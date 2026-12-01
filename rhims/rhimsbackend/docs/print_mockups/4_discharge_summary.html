@@ -1,0 +1,27 @@
+<!doctype html><html><head><meta charset='utf-8'><title>4_discharge_summary</title><style>
+@page { size: A5 portrait; margin: 8mm 8mm 12mm 8mm;
+  @bottom-center { content: "Page " counter(page) " of " counter(pages); font: 8pt Inter, Arial, sans-serif; color:#64748B }
+  @bottom-left { content: "Computer-generated bill"; font: 7pt Inter, Arial, sans-serif; color:#94A3B8 } }
+*{box-sizing:border-box} body{font-family:Inter,Arial,sans-serif;color:#0F172A;font-size:9pt;margin:0}
+table{width:100%;border-collapse:collapse} thead{display:table-header-group} tr{page-break-inside:avoid}
+.hd{text-align:center;border-bottom:2px solid #E5E7EB;padding-bottom:5px;margin-bottom:5px}
+.hd h1{font-size:14pt;margin:0}.hd p{margin:1px 0 0;font-size:8.5pt;color:#64748B}
+.meta{display:grid;grid-template-columns:1fr 1fr;gap:2px 10px;font-size:8.5pt;margin:4px 0 6px}
+.meta span.l{color:#94A3B8;display:inline-block;min-width:70px}
+.stamp{display:inline-block;border:1.5px solid #B45309;color:#B45309;font-weight:700;font-size:8pt;padding:1px 6px;border-radius:4px;margin-left:6px}
+.sec{font-size:7.5pt;font-weight:700;color:#94A3B8;text-transform:uppercase;letter-spacing:.5px;margin:8px 0 3px}
+.t th{background:#F8FAFC;font-size:7.5pt;color:#64748B;text-align:right;padding:3px 4px;border-bottom:1px solid #E5E7EB}
+.t th:first-child,.t td:first-child{text-align:left}
+.t td{padding:3px 4px;border-bottom:1px solid #F1F5F9;text-align:right;font-size:8.5pt;vertical-align:top}
+.t td small{display:block;color:#94A3B8;font-size:7pt}
+.late{color:#B45309;font-weight:600}
+.sub td{font-weight:700;background:#F8FAFC}
+.tot{margin-top:8px;border-top:2px solid #E5E7EB;padding-top:5px;font-size:9pt}
+.tot div{display:flex;justify-content:space-between;margin-bottom:2px}
+.tot .g{font-size:11pt;font-weight:700;border-top:1px solid #E5E7EB;padding-top:4px;margin-top:3px}
+.pay{margin-top:7px;border:1px solid #E5E7EB;border-radius:5px;padding:5px 8px;font-size:9pt}
+.pay div{display:flex;justify-content:space-between;margin-bottom:2px}.pay .b{font-weight:700;font-size:10pt}
+.note{font-size:7.5pt;color:#64748B;margin-top:6px}
+.ft{margin-top:10px;border-top:1px dashed #E5E7EB;padding-top:5px;text-align:center;font-size:7.5pt;color:#94A3B8}
+.pb{page-break-before:always}
+</style></head><body><table><thead><tr><td><div class="hd"><h1>RHIMS Hospital</h1><p>Discharge Bill · Summary</p></div><div class="meta"><div><span class="l">Patient</span><b>Ravi Kumar</b></div><div><span class="l">Age / Sex</span><b>54 / Male</b></div><div><span class="l">Stay</span><b>IP-0007 (IP)</b></div><div><span class="l">Admitted</span><b>04 Nov 2026</b></div><div><span class="l">Bill No.</span><b>TVM-DIS-0004</b></div><div><span class="l">Discharged</span><b>07 Nov 2026</b></div><div><span class="l">Outcome</span><b>Discharged</b></div><div><span class="l">Status</span><b>Issued · unpaid</b></div></div></td></tr></thead><tbody><tr><td><div class="sec">Whole-stay statement</div><table class="t"><thead><tr><th>Section</th><th>Amount</th><th>GST</th><th>Total</th></tr></thead><tbody><tr><td>Medicines (administered)</td><td>1,050.10</td><td>91.88</td><td>1,141.98</td></tr><tr><td>Procedures</td><td>450.00</td><td>0.00</td><td>450.00</td></tr><tr><td>Surgicals</td><td>140.00</td><td>16.80</td><td>156.80</td></tr><tr><td>Doctor visits</td><td>2,000.00</td><td>0.00</td><td>2,000.00</td></tr><tr><td>Nursing charges</td><td>3,200.00</td><td>0.00</td><td>3,200.00</td></tr></tbody></table><div class="tot"><div><span>Whole-stay subtotal</span><span>₹6,840.10</span></div><div><span>GST</span><span>₹108.68</span></div><div class="g"><span>Whole-stay total</span><span>₹6,948.78</span></div><div><span>Already billed on daily bills</span><span>− ₹1,748.78</span></div><div><span><b>This bill (visits + nursing)</b></span><span><b>₹5,200.00</b></span></div></div><div class="sec">Earlier bills</div><table class="t"><thead><tr><th>Bill</th><th>Total</th><th>Paid</th><th>Balance</th></tr></thead><tbody><tr><td>TVM-INT-0010<small>04 Nov</small></td><td>412.60</td><td>412.60</td><td>0.00</td></tr><tr><td>TVM-INT-0011<small>05 Nov</small></td><td>690.15</td><td>300.00</td><td>390.15</td></tr><tr><td>TVM-INT-0012<small>06 Nov</small></td><td>413.03</td><td>0.00</td><td>413.03</td></tr><tr><td>TVM-INT-0013<small>07 Nov</small></td><td>233.00</td><td>0.00</td><td>233.00</td></tr></tbody></table></td></tr></tbody></table><div class="pay"><div><span>Total</span><span>₹6,948.78</span></div><div><span>Paid so far</span><span>₹1,712.60</span></div><div class="b"><span>Balance</span><span>₹5,236.18</span></div></div><p class="note">Paid so far includes payments on earlier bills and advance deposit (values are wired in Stage 6B).</p><div class="ft">Thank you for choosing RHIMS Hospital</div></body></html>

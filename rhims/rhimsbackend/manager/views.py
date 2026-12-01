@@ -20,12 +20,13 @@ from rest_framework import status
 
 from rest_framework.permissions import AllowAny
 
-from authentication.permissions import IsAdminOrManager, IsManager, IsAdminOrManagerOrPharmacistRead, IsAdminOrManagerOrReceptionistRead
+from authentication.permissions import IsAdminOrManager, IsManager, IsManagerOrGroupAdmin, IsAdminOrManagerOrPharmacistRead, IsAdminOrManagerOrReceptionistRead
 from authentication.utils import is_group_admin_user, get_user_branch, scope_queryset_to_branch, resolve_branch_for_write
 from authentication.throttling import PublicWriteThrottle
 from administration.models import StaffProfile, HospitalSettings, Branch
 from administration.serializers import DoctorProfileSerializer as EmrDoctorProfileSerializer
 from doctor.models import DoctorProfile as EmrDoctorProfile
+from . import lab_money
 from .models import (
     SupportStaff, Attendance, LeaveRequest, SalaryRecord, SalaryEntry, HospitalExpense,
     OtherIncome, Dealer, DealerTransaction,
@@ -199,18 +200,17 @@ def _get_pharmacy_revenue(start, end, branch=None):
 
 
 def _get_lab_revenue(start, end, branch=None):
+    """
+    Lab revenue the HOSPITAL earned in the period -> (gross total, count). Stage 8D:
+      * a THIRD-PARTY branch's lab bills are NOT hospital revenue (the third-party lab collects and keeps that money;
+        only partner payments the hospital receives count, as Other Income) -> excluded;
+      * for a hospital-run branch: lab bills paid at the counter, PLUS the LAB lines of discharge bills whose stay is
+        settled, each exactly once (a stay-linked LabBill stays PENDING on the lab side, so it is never counted twice).
+    With branch=None (a group admin viewing every branch) third-party branches are left out.
+    See manager/lab_money.py for the full rule. Informational on the Finance dashboard; not part of revenue.total.
+    """
     try:
-        from lab.models import LabBill
-        lo, hi = _local_day_range(start, end)
-        qs = LabBill.objects.filter(
-            created_at__range=(lo, hi),   # FIX 3: was created_at__date__range (see _local_day_range)
-            payment_status="PAID",
-        )
-        if branch is not None:
-            qs = qs.filter(branch=branch)
-        total = qs.aggregate(t=Sum("total_amount"))["t"] or Decimal("0")
-        count = qs.count()
-        return total, count
+        return lab_money.hospital_lab_revenue(start, end, branch)
     except Exception:
         logger.exception("_get_lab_revenue failed")
         return Decimal("0"), 0
@@ -841,13 +841,19 @@ def _pharmacy_revenue_by_day(start, end, trunc=TruncDate, branch=None):
 
 
 def _lab_revenue_by_day(start, end, trunc=TruncDate, branch=None):
+    """
+    Per-bucket version of _get_lab_revenue (same rule, same numbers): counter-paid lab bills of hospital-run branches
+    (bucketed by bill date) + settled discharge-bill lab lines (bucketed by the day the stay was settled), once each.
+    A third-party branch contributes nothing.
+    """
     try:
-        from lab.models import LabBill
-        lo, hi = _local_day_range(start, end)
-        qs = LabBill.objects.filter(created_at__range=(lo, hi), payment_status="PAID")
-        if branch is not None:
-            qs = qs.filter(branch=branch)
-        return _grouped_by_bucket(qs, "created_at", "total_amount", truncator=trunc)
+        result = _grouped_by_bucket(lab_money.counter_paid_bills(start, end, branch), "created_at", "total_amount", truncator=trunc)
+        bucket_fn = _bucket_key_month if trunc is TruncMonth else _bucket_key_day
+        for line in lab_money.settled_stay_lab(start, end, branch):
+            key = bucket_fn(line["settled_at"])
+            total, count = result.get(key, (Decimal("0"), 0))
+            result[key] = (total + line["gross"], count + 1)
+        return result
     except Exception:
         logger.exception("_lab_revenue_by_day failed")
         return {}
@@ -2252,9 +2258,11 @@ class SalaryListView(APIView):
         # record exists from before this was enforced at creation time.
         # ✅ FIX: previously unscoped — a branch Manager could see every
         # branch's salary records here.
+        # Stage 8 (D53): at a HOSPITAL-run lab branch the manager DOES pay the lab staff, so only
+        # THIRD_PARTY-lab branches keep the exclusion.
         qs = _scope_dual_staff_qs(
             SalaryRecord.objects.select_related("staff_profile__user", "support_staff")
-            .exclude(staff_profile__role="Lab Technician"),
+            .exclude(Q(staff_profile__role="Lab Technician") & Q(staff_profile__branch__hospital_settings__lab_operator="THIRD_PARTY")),
             request.user,
         )
         month       = request.query_params.get("month")
@@ -2354,10 +2362,9 @@ class SalaryGenerateView(APIView):
     doesn't already exist, so the manager has a ready sheet to add
     Salary/Bonus/Deduction entries to. Existing rows are left untouched.
 
-    Lab Technicians are excluded on purpose: they're only issued login
-    credentials to mark attendance and record their work — the hospital
-    does not pay their salary through this system — so no row is ever
-    generated for them here.
+    Lab Technicians: at a THIRD_PARTY-lab branch they are excluded on purpose (login + attendance only,
+    no salary row is ever generated). At a HOSPITAL-run lab branch they ARE included (Stage 8, D53) and the
+    manager decides their salary like any other staff member.
 
     Attendance counts for the month are copied in purely as read-only,
     informational context; they never drive net_salary. Doctor pay is
@@ -2393,7 +2400,8 @@ class SalaryGenerateView(APIView):
         # (and thus see/create) blank salary rows for every branch's
         # active staff in one call, not just their own branch.
         staff_qs = scope_queryset_to_branch(
-            StaffProfile.objects.filter(is_active=True).exclude(role="Lab Technician").select_related("user"),
+            StaffProfile.objects.filter(is_active=True)
+            .exclude(Q(role="Lab Technician") & Q(branch__hospital_settings__lab_operator="THIRD_PARTY")).select_related("user"),
             request.user, branch_field="branch", branch_id=request.data.get("branch"),
         )
         support_qs = scope_queryset_to_branch(
@@ -5499,3 +5507,88 @@ class PublicContactInquiryCreateView(APIView):
         except DjangoValidationError as exc:
             return Response({"error": _safe_detail(exc)}, status=400)
         return Response({"message": "Thank you — we'll be in touch soon."}, status=201)
+
+
+# ═══════════════════════════════════════════════════════
+# STAGE 8D — LAB MONEY (one page per branch; the view follows the branch's lab type)
+# ═══════════════════════════════════════════════════════
+def _lab_money_context(request):
+    """(start, end, branch, error). Lab money is per branch (each branch has ONE lab type), so a group admin must pick one."""
+    period = request.query_params.get("period", "month")
+    bounds = _period_bounds(period, timezone.localdate(), request)
+    if bounds is None:
+        return None, None, None, Response({"error": "Provide start and end dates for custom period."}, status=400)
+    start, end = bounds
+    if start > end:
+        return None, None, None, Response({"error": "start date must be before end date."}, status=400)
+    branch, error = _resolve_dashboard_branch(request)
+    if error:
+        return None, None, None, error
+    if branch is None:
+        return None, None, None, Response({"error": "Choose a branch: lab money is shown per branch."}, status=400)
+    return start, end, branch, None
+
+
+class LabMoneyView(APIView):
+    """
+    GET /api/manager/lab-money/?period=today|week|month|year|custom&start=&end=[&branch=<id>]
+    Hospital-run lab -> "Lab profit"; third-party lab -> "Lab collections". Manager and group admin only; branch-scoped.
+    """
+    permission_classes = [IsManagerOrGroupAdmin]
+
+    def get(self, request):
+        start, end, branch, error = _lab_money_context(request)
+        if error:
+            return error
+        return Response(lab_money.build_report(start, end, branch))
+
+
+class LabMoneyExportView(APIView):
+    """GET /api/manager/lab-money/export/ — the same figures as a CSV file."""
+    permission_classes = [IsManagerOrGroupAdmin]
+
+    def get(self, request):
+        from django.http import HttpResponse
+        start, end, branch, error = _lab_money_context(request)
+        if error:
+            return error
+        report = lab_money.build_report(start, end, branch)
+        name = "lab-collections" if report["view"] == "LAB_COLLECTIONS" else "lab-profit"
+        resp = HttpResponse(lab_money.to_csv(report), content_type="text/csv; charset=utf-8")
+        resp["Content-Disposition"] = f'attachment; filename="{name}-{branch.code}-{start}-{end}.csv"'
+        return resp
+
+
+class LabPartnerPaymentView(APIView):
+    """
+    POST /api/manager/lab-money/partner-payments/ — the manager records rent / share RECEIVED from a third-party lab.
+    Saved as OtherIncome (category "Lab partner payment"): the only lab money that counts as hospital income there.
+    """
+    permission_classes = [IsManagerOrGroupAdmin]
+
+    def post(self, request):
+        branch, error = resolve_branch_for_write(request, required=True)
+        if error:
+            return error
+        if lab_money.lab_operator_of(branch) != "THIRD_PARTY":
+            return Response({"error": "This branch runs its own lab; there is no partner payment to record."}, status=400)
+        try:
+            amount = Decimal(str(request.data.get("amount", "")).strip())
+        except Exception:
+            return Response({"errors": {"amount": "Enter the amount received."}}, status=400)
+        if not amount.is_finite() or amount <= 0:
+            return Response({"errors": {"amount": "Amount must be more than zero."}}, status=400)
+        raw_date = request.data.get("date") or str(timezone.localdate())
+        try:
+            on = date.fromisoformat(str(raw_date))
+        except ValueError:
+            return Response({"errors": {"date": "Invalid date."}}, status=400)
+        if on > timezone.localdate():
+            return Response({"errors": {"date": "Date cannot be in the future."}}, status=400)
+        try:
+            income = lab_money.record_partner_payment(
+                request.user, branch, amount, on, title=request.data.get("title", ""),
+                receipt_number=request.data.get("receipt_number", ""), description=request.data.get("description", ""))
+        except DjangoValidationError as exc:
+            return Response({"errors": exc.message_dict if hasattr(exc, "message_dict") else {"error": exc.messages}}, status=400)
+        return Response({"message": "Partner payment recorded.", "data": OtherIncomeSerializer(income).data}, status=201)

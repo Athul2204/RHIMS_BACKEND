@@ -3,6 +3,7 @@ from django.urls import path
 from .views import (
     ManagerBranchesView,
     FinanceDashboardView,
+    LabMoneyView, LabMoneyExportView, LabPartnerPaymentView,
     AllBillsView,
     BillDetailView,
     PurchasesAndRefundsView,
@@ -55,6 +56,9 @@ urlpatterns = [
     path("finance/",                    FinanceDashboardView.as_view(),   name="manager-finance"),
     path("bills/",                      AllBillsView.as_view(),           name="manager-bills"),
     path("bills/detail/",               BillDetailView.as_view(),         name="manager-bill-detail"),
+    path("lab-money/",                  LabMoneyView.as_view(),           name="manager-lab-money"),
+    path("lab-money/export/",           LabMoneyExportView.as_view(),     name="manager-lab-money-export"),
+    path("lab-money/partner-payments/", LabPartnerPaymentView.as_view(),  name="manager-lab-partner-payment"),
     path("purchases/",                  PurchasesAndRefundsView.as_view(), name="manager-purchases"),
 
     # ── Support staff (non-EMR) ───────────────────────────────────

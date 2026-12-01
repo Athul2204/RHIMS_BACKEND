@@ -23,6 +23,7 @@ from .models import (
     SupplyReturn,
     SupplyReturnReasonChoices,
     SupplyCategoryChoices,
+    BillingModeChoices,
     SupplyUnitChoices,
     GeneralItem,
     GeneralItemBatch,
@@ -64,6 +65,8 @@ class MedicineSerializer(serializers.ModelSerializer):
             'default_route_display',
             'description',
             'is_active',
+            'is_controlled',
+            'billing_mode',
         ]
         read_only_fields = ['medicine_id', 'branch']
 
@@ -91,6 +94,10 @@ class MedicineWriteSerializer(serializers.Serializer):
         allow_blank=False,
         help_text='Default administration route for this medicine (required).',
     )
+    # Stage 2B (D58): no default on purpose — leaving it out of a PATCH must not change it.
+    is_controlled = serializers.BooleanField(required=False)
+    # Stage 3 (D52): PER_UNIT / WHOLE_CONTAINER. Left out = derived from the medicine type.
+    billing_mode = serializers.ChoiceField(choices=BillingModeChoices.choices, required=False)
     description = serializers.CharField(required=False, allow_blank=True)
     is_active = serializers.BooleanField(required=False, default=True)
 
@@ -123,10 +130,15 @@ class MedicineWriteSerializer(serializers.Serializer):
 class MedicineWithBatchesSerializer(MedicineSerializer):
     batches = serializers.SerializerMethodField()
     total_stock = serializers.SerializerMethodField()
+    used_by_procedures = serializers.SerializerMethodField()
 
     def get_batches(self, obj):
         batches = obj.batches.all()
         return MedicineBatchDetailSerializer(batches, many=True).data
+
+    def get_used_by_procedures(self, obj):
+        """Procedures that give this medicine (e.g. an injection) - so the pharmacy knows what depends on this stock."""
+        return sorted(p.name for p in obj.procedures_using.all() if p.is_active and not p.created_by_pharmacist)
     
     def get_total_stock(self, obj):
         """Calculate total available stock across all ACTIVE batches"""
@@ -139,7 +151,7 @@ class MedicineWithBatchesSerializer(MedicineSerializer):
         return total
 
     class Meta(MedicineSerializer.Meta):
-        fields = MedicineSerializer.Meta.fields + ['batches', 'total_stock']
+        fields = MedicineSerializer.Meta.fields + ['batches', 'total_stock', 'used_by_procedures']
 
 
 # ============================================================
@@ -395,6 +407,8 @@ class PharmacyBillMedicineItemSerializer(serializers.ModelSerializer):
     medicine_type = serializers.CharField(source='batch.medicine.medicine_type', read_only=True)
     medicine_type_display = serializers.CharField(source='batch.medicine.get_medicine_type_display', read_only=True)
     batch_number = serializers.CharField(source='batch.batch_number', read_only=True)
+    expiry_date = serializers.DateField(source='batch.expiry_date', read_only=True, allow_null=True)
+    is_expired = serializers.SerializerMethodField()
     available_stock = serializers.SerializerMethodField()
     is_dispensed = serializers.BooleanField(read_only=True)
 
@@ -411,6 +425,10 @@ class PharmacyBillMedicineItemSerializer(serializers.ModelSerializer):
 
     def get_available_stock(self, obj):
         return obj.batch.quantity
+
+    def get_is_expired(self, obj):
+        from pharmacist.expiry import is_expired
+        return is_expired(obj.batch.expiry_date)
 
     class Meta:
         model = PharmacyBillMedicineItem
@@ -430,6 +448,9 @@ class PharmacyBillMedicineItemSerializer(serializers.ModelSerializer):
             'item_total',
             'available_stock',
             'is_dispensed',
+            'expiry_date',
+            'is_expired',
+            'cancelled',
             'route',
             'route_display',
             'frequency',
@@ -471,6 +492,9 @@ class PharmacyBillMedicineItemSerializer(serializers.ModelSerializer):
 class PharmacyBillProcedureItemSerializer(serializers.ModelSerializer):
     procedure_name = serializers.CharField(source='display_name', read_only=True)
     is_manual = serializers.SerializerMethodField()
+    category = serializers.SerializerMethodField()
+    source_order_id = serializers.SerializerMethodField()
+    done_by_name = serializers.SerializerMethodField()
 
     class Meta:
         model = PharmacyBillProcedureItem
@@ -483,12 +507,32 @@ class PharmacyBillProcedureItemSerializer(serializers.ModelSerializer):
             'is_manual',
             'quantity',
             'unit_charge',
+            'gst_percentage',
             'item_total',
+            'source',
+            'given_at',
+            'category',
+            'source_order_id',
+            'done_by_name',
         ]
-        read_only_fields = ['item_id', 'procedure_name', 'is_manual', 'unit_charge', 'item_total']
+        read_only_fields = ['item_id', 'procedure_name', 'is_manual', 'unit_charge', 'item_total', 'category', 'source_order_id', 'done_by_name']
 
     def get_is_manual(self, obj):
         return obj.procedure_id is None
+
+    def get_category(self, obj):
+        return 'PROCEDURE'
+
+    def get_source_order_id(self, obj):
+        if obj.task_completion_id:
+            return obj.task_completion.task.order_id
+        return None
+
+    def get_done_by_name(self, obj):
+        if obj.task_completion_id and obj.task_completion.done_by:
+            u = obj.task_completion.done_by
+            return (u.get_full_name() or u.username).strip()
+        return None
 
 
 # ============================================================
@@ -497,12 +541,153 @@ class PharmacyBillProcedureItemSerializer(serializers.ModelSerializer):
 
 class PharmacyBillSerializer(serializers.ModelSerializer):
     medicine_items = PharmacyBillMedicineItemSerializer(many=True, read_only=True)
-    procedure_items = PharmacyBillProcedureItemSerializer(many=True, read_only=True)
+    procedure_items = serializers.SerializerMethodField()
+    administered_items = serializers.SerializerMethodField()
+    supply_items = serializers.SerializerMethodField()
+    treatment_totals = serializers.SerializerMethodField()
+    sections = serializers.SerializerMethodField()
     general_items = serializers.SerializerMethodField()
     is_dispensed = serializers.BooleanField(read_only=True)
     can_add_items = serializers.SerializerMethodField()
     dispense_status = serializers.SerializerMethodField()
     patient_info = serializers.SerializerMethodField()
+
+    def get_procedure_items(self, obj):
+        qs = obj.procedure_items.filter(voided=False).select_related('procedure', 'task_completion__task', 'task_completion__done_by')
+        return PharmacyBillProcedureItemSerializer(qs, many=True).data
+
+    def get_administered_items(self, obj):
+        qs = obj.administered_items.filter(voided=False).select_related(
+            'medicine', 'batch', 'task_completion__task__order', 'task_completion__done_by'
+        )
+        out = []
+        for l in qs:
+            order = l.task_completion.task.order if l.task_completion_id else None
+            u = l.task_completion.done_by if l.task_completion_id else None
+            cat = 'PROCEDURE_MEDICINE' if (order and order.kind == 'PROCEDURE') else 'OTHER_MEDICINE'
+            out.append({
+                'item_id': l.pk,
+                'medicine': l.medicine_id,
+                'medicine_name': l.medicine.name,
+                'medicine_strength': l.medicine.strength or '',
+                'batch_number': l.batch.batch_number if l.batch_id else '',
+                'quantity': l.quantity,
+                'unit_mrp': str(l.unit_mrp),
+                'gst_percentage': str(l.gst_percentage),
+                'item_total': str(l.item_total),
+                'source': l.source,
+                'given_at': l.given_at.isoformat() if l.given_at else None,
+                'given_by_name': (u.get_full_name() or u.username).strip() if u else None,
+                'category': cat,
+                'source_order_id': order.order_id if order else None,
+            })
+        return out
+
+    def get_supply_items(self, obj):
+        qs = obj.supply_items.filter(voided=False).select_related(
+            'supply_item', 'batch', 'usage_log__order', 'usage_log__used_by'
+        )
+        out = []
+        for l in qs:
+            order = l.usage_log.order if l.usage_log_id else None
+            u = l.usage_log.used_by if l.usage_log_id else None
+            if order and order.kind == 'PROCEDURE':
+                cat = 'PROCEDURE_SUPPLY'
+            elif l.supply_item.category == 'SURGICAL':
+                cat = 'SURGICAL_SUPPLY'
+            else:
+                cat = 'OTHER_SUPPLY'
+            out.append({
+                'item_id': l.pk,
+                'supply_item': l.supply_item_id,
+                'supply_item_name': l.supply_item.name,
+                'batch_number': l.batch.batch_number if l.batch_id else '',
+                'quantity': l.quantity,
+                'unit_mrp': str(l.unit_mrp),
+                'gst_percentage': str(l.gst_percentage),
+                'item_total': str(l.item_total),
+                'used_at': l.used_at.isoformat() if l.used_at else None,
+                'used_by_name': (u.get_full_name() or u.username).strip() if u else None,
+                'category': cat,
+                'source_order_id': order.order_id if order else None,
+            })
+        return out
+
+    def get_treatment_totals(self, obj):
+        from decimal import Decimal, ROUND_HALF_UP
+        q2 = lambda d: str(d.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
+        proc_sub = Decimal('0.00')
+        proc_gst = Decimal('0.00')
+        for l in obj.procedure_items.filter(voided=False):
+            proc_sub += Decimal(str(l.item_total))
+            proc_gst += Decimal(str(l.item_total)) * Decimal(str(l.gst_percentage)) / Decimal('100')
+        adm_sub = Decimal('0.00')
+        adm_gst = Decimal('0.00')
+        for l in obj.administered_items.filter(voided=False):
+            adm_sub += Decimal(str(l.item_total))
+            adm_gst += Decimal(str(l.item_total)) * Decimal(str(l.gst_percentage)) / Decimal('100')
+        sup_sub = Decimal('0.00')
+        sup_gst = Decimal('0.00')
+        for l in obj.supply_items.filter(voided=False):
+            sup_sub += Decimal(str(l.item_total))
+            sup_gst += Decimal(str(l.item_total)) * Decimal(str(l.gst_percentage)) / Decimal('100')
+        sub = proc_sub + adm_sub + sup_sub
+        gst = (proc_gst + adm_gst + sup_gst).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        return {
+            'procedures_subtotal': q2(proc_sub),
+            'administered_subtotal': q2(adm_sub),
+            'supplies_subtotal': q2(sup_sub),
+            'treatment_subtotal': q2(sub),
+            'treatment_gst': q2(gst),
+            'treatment_total': q2(sub + gst),
+        }
+
+    def get_sections(self, obj):
+        """
+        The bill broken down under its MAIN HEADINGS, each with its own item count and amount, so the pharmacist (and the
+        printed receipt) can see exactly what the Grand Total is made of. `amount` EXCLUDES GST (R5), `gst` is that
+        heading's GST and `total` = amount + gst. The headings' amounts add up to bill.subtotal, their GST to bill.gst_amount.
+        """
+        from decimal import Decimal, ROUND_HALF_UP
+        from pharmacist.models import PharmacyBillMedicineItem, PharmacyBillGeneralItem, StayBillServiceLine
+        q2 = lambda d: d.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+        def tally(rows):
+            amount = gst = Decimal('0')
+            n = 0
+            for r in rows:
+                n += 1
+                amount += Decimal(str(r.item_total))
+                gst += Decimal(str(r.item_total)) * Decimal(str(r.gst_percentage or 0)) / Decimal('100')
+            return n, amount, gst
+
+        adm_proc, adm_other = [], []
+        for l in obj.administered_items.filter(voided=False).select_related('task_completion__task__order'):
+            order = l.task_completion.task.order if l.task_completion_id else None
+            (adm_proc if (order and order.kind == 'PROCEDURE') else adm_other).append(l)
+
+        groups = [
+            ('PRESCRIBED_MEDICINES', 'Prescribed Medicines (doctor\'s prescription)',
+             PharmacyBillMedicineItem.objects.filter(bill=obj, cancelled=False)),
+            ('TREATMENT_MEDICINES', 'Treatment Orders — Medicines Given (give now / nurse)', adm_other),
+            ('PROCEDURES', 'Procedures', obj.procedure_items.filter(voided=False)),
+            ('PROCEDURE_MEDICINES', 'Medicines Used in Procedures', adm_proc),
+            ('SUPPLIES', 'Supplies & Equipment', obj.supply_items.filter(voided=False)),
+            ('GENERAL_ITEMS', 'General Items', PharmacyBillGeneralItem.objects.filter(bill=obj, cancelled=False)),
+        ]
+        out = []
+        for key, title, rows in groups:
+            n, amount, gst = tally(rows)
+            if n:
+                out.append({'key': key, 'title': title, 'count': n, 'amount': str(q2(amount)),
+                            'gst': str(q2(gst)), 'total': str(q2(amount + gst))})
+        # Stay service charges (doctor visits / nursing / lab) live only on discharge bills
+        for code, label in StayBillServiceLine.SECTION_CHOICES:
+            n, amount, gst = tally(StayBillServiceLine.objects.filter(bill=obj, section=code))
+            if n:
+                out.append({'key': f'SERVICE_{code}', 'title': label, 'count': n, 'amount': str(q2(amount)),
+                            'gst': str(q2(gst)), 'total': str(q2(amount + gst))})
+        return out
 
     def get_general_items(self, obj):
         # Local import avoids a circular reference at module load time
@@ -548,6 +733,7 @@ class PharmacyBillSerializer(serializers.ModelSerializer):
         fields = [
             'bill_id',
             'bill_number',
+            'bill_kind',
             'patient',
             'patient_name',
             'consultation_bill',
@@ -574,6 +760,10 @@ class PharmacyBillSerializer(serializers.ModelSerializer):
             'dispense_status',
             'medicine_items',
             'procedure_items',
+            'administered_items',
+            'supply_items',
+            'treatment_totals',
+            'sections',
             'general_items',
             'notes',
             'dispensing_confirmed',          # ← NEW
@@ -736,9 +926,30 @@ class CreateBillSerializer(serializers.Serializer):
         return data
 
 
+class BatchAllocationSerializer(serializers.Serializer):
+    batch_id = serializers.IntegerField()
+    quantity = serializers.IntegerField(min_value=1)
+
+
 class AddMedicineItemSerializer(serializers.Serializer):
-    batch_id = serializers.IntegerField(required=True)
-    quantity = serializers.IntegerField(required=True, min_value=1)
+    """
+    Three ways to add a medicine (exactly one):
+      1. { batch_id, quantity }                      one batch, as before
+      2. { medicine_id, quantity }                   system splits across batches, oldest expiry first
+      3. { allocations: [{batch_id, quantity}, ...] }   pharmacist-chosen split across batches
+    """
+    batch_id = serializers.IntegerField(required=False)
+    medicine_id = serializers.IntegerField(required=False)
+    quantity = serializers.IntegerField(required=False, min_value=1)
+    allocations = BatchAllocationSerializer(many=True, required=False, allow_empty=False)
+
+    def validate(self, data):
+        modes = [bool(data.get('batch_id')), bool(data.get('medicine_id')), bool(data.get('allocations'))]
+        if sum(modes) != 1:
+            raise serializers.ValidationError('Send exactly one of: batch_id, medicine_id, or allocations.')
+        if not data.get('allocations') and not data.get('quantity'):
+            raise serializers.ValidationError({'quantity': 'This field is required.'})
+        return data
     # Optional: when this item is being added from a doctor's prescription
     # (e.g. the "Prescribed Medicines" quick-add list), pass the source
     # PrescriptionItem id here so the bill line carries its dose/frequency/
@@ -1275,6 +1486,8 @@ class SupplyItemSerializer(serializers.ModelSerializer):
     unit_display = serializers.CharField(source='get_unit_display', read_only=True)
     total_stock = serializers.SerializerMethodField()
     total_stock_value = serializers.SerializerMethodField()
+    total_stock_mrp_value = serializers.SerializerMethodField()
+    price_pending_batches = serializers.SerializerMethodField()
     is_low_stock = serializers.SerializerMethodField()
     batch_count = serializers.SerializerMethodField()
     branch_name = serializers.CharField(source='branch.name', read_only=True, default=None)
@@ -1285,8 +1498,9 @@ class SupplyItemSerializer(serializers.ModelSerializer):
         fields = [
             'item_id', 'branch', 'branch_name', 'branch_code',
             'name', 'category', 'category_display', 'unit', 'unit_display',
-            'description', 'low_stock_threshold', 'is_active',
-            'total_stock', 'total_stock_value', 'is_low_stock', 'batch_count',
+            'description', 'low_stock_threshold', 'is_active', 'is_billable',
+            'total_stock', 'total_stock_value', 'total_stock_mrp_value', 'price_pending_batches',
+            'is_low_stock', 'batch_count',
             'created_at', 'updated_at',
         ]
         read_only_fields = ['item_id', 'branch', 'created_at', 'updated_at']
@@ -1296,6 +1510,14 @@ class SupplyItemSerializer(serializers.ModelSerializer):
 
     def get_total_stock_value(self, obj):
         return obj.total_stock_value
+
+    def get_total_stock_mrp_value(self, obj):
+        return obj.total_stock_mrp_value
+
+    def get_price_pending_batches(self, obj):
+        from .pricing import NEEDS_PRICE_Q
+        qs = obj.batches.filter(quantity__gt=0).exclude(status='REJECTED')
+        return qs.filter(NEEDS_PRICE_Q).count() if obj.is_billable else qs.filter(price_pending=True).count()
 
     def get_is_low_stock(self, obj):
         return obj.is_low_stock
@@ -1312,6 +1534,8 @@ class SupplyItemWriteSerializer(serializers.Serializer):
     description = serializers.CharField(required=False, allow_blank=True, allow_null=True)
     low_stock_threshold = serializers.IntegerField(required=False, min_value=0, default=10)
     is_active = serializers.BooleanField(required=False, default=True)
+    # Stage 3: no default on purpose — leaving it out of a PATCH must not change it (model default is True).
+    is_billable = serializers.BooleanField(required=False)
 
     def validate_name(self, value):
         # Branch-scoped, matching SupplyItem.Meta.unique_together =
@@ -1340,6 +1564,7 @@ class SupplyBatchSerializer(serializers.ModelSerializer):
     received_by_name = serializers.SerializerMethodField()
     remaining_percentage = serializers.SerializerMethodField()
     is_expiring_soon = serializers.BooleanField(read_only=True)
+    is_priced = serializers.BooleanField(read_only=True)
     dealer_name = serializers.CharField(source='dealer.name', read_only=True, default=None)
 
     class Meta:
@@ -1347,6 +1572,7 @@ class SupplyBatchSerializer(serializers.ModelSerializer):
         fields = [
             'batch_id', 'batch_number', 'supply_item', 'supply_item_name',
             'quantity', 'original_quantity', 'unit_cost', 'total_cost',
+            'mrp', 'gst_percentage', 'price_pending', 'is_priced', 'status',
             'supplier_name', 'supplier_contact', 'invoice_number',
             'dealer', 'dealer_name', 'settlement_method',
             'purchase_date', 'expiry_date', 'notes',
@@ -1374,6 +1600,11 @@ class SupplyBatchWriteSerializer(serializers.Serializer):
     batch_number = serializers.CharField(required=True, max_length=100)
     quantity = serializers.IntegerField(required=True, min_value=1)
     unit_cost = serializers.DecimalField(required=True, max_digits=10, decimal_places=2, min_value=0)
+    # Stage 3 (D8): selling price. Mandatory — together with the cost — for a BILLABLE item; optional for a non-billable one.
+    mrp = serializers.DecimalField(required=False, allow_null=True, max_digits=10, decimal_places=2, min_value=0)
+    gst_percentage = serializers.DecimalField(required=False, max_digits=5, decimal_places=2, min_value=0, max_value=100, default=0)
+    # Optionally change the item's billable flag at the same time (audited by the view).
+    is_billable = serializers.BooleanField(required=False)
     supplier_name = serializers.CharField(required=True, max_length=200)
     supplier_contact = serializers.CharField(required=True, max_length=100)
     invoice_number = serializers.CharField(required=True, max_length=100)
@@ -1428,6 +1659,18 @@ class SupplyBatchWriteSerializer(serializers.Serializer):
         versions, which only have an id and must re-scope by branch.
         """
         supply_item = self.context.get('supply_item')
+        # Stage 3 (D8, decision 2): a BILLABLE item's new stock needs BOTH a cost and an MRP before it can be saved,
+        # so it is never created price-pending. A non-billable item is never sold, so it may have no MRP.
+        billable = data.get('is_billable', supply_item.is_billable if supply_item is not None else True)
+        mrp = data.get('mrp')
+        if billable:
+            from .pricing import PricingError, validate_prices
+            try:
+                validate_prices(data.get('unit_cost'), mrp, data.get('gst_percentage', 0))
+            except PricingError as exc:
+                raise serializers.ValidationError({exc.field or 'mrp': str(exc)})
+        elif mrp is not None and data.get('unit_cost') is not None and data['unit_cost'] > mrp:
+            raise serializers.ValidationError({'mrp': f"Cost price (₹{data['unit_cost']}) cannot be greater than MRP (₹{mrp})."})
         batch_number = data.get('batch_number')
         if supply_item is not None and batch_number:
             if SupplyBatch.objects.filter(supply_item=supply_item, batch_number=batch_number).exists():
@@ -1717,11 +1960,17 @@ class PharmacyBillGeneralItemSerializer(serializers.ModelSerializer):
     brand = serializers.CharField(source='batch.general_item.brand', read_only=True, allow_null=True)
     category = serializers.CharField(source='batch.general_item.category', read_only=True)
     batch_number = serializers.CharField(source='batch.batch_number', read_only=True)
+    expiry_date = serializers.DateField(source='batch.expiry_date', read_only=True, allow_null=True)
+    is_expired = serializers.SerializerMethodField()
     available_stock = serializers.SerializerMethodField()
     is_dispensed = serializers.BooleanField(read_only=True)
 
     def get_available_stock(self, obj):
         return obj.batch.quantity
+
+    def get_is_expired(self, obj):
+        from pharmacist.expiry import is_expired
+        return is_expired(obj.batch.expiry_date)
 
     class Meta:
         model = PharmacyBillGeneralItem
@@ -1739,6 +1988,8 @@ class PharmacyBillGeneralItemSerializer(serializers.ModelSerializer):
             'item_total',
             'available_stock',
             'is_dispensed',
+            'expiry_date',
+            'is_expired',
             'created_at',
             'updated_at',
         ]
@@ -1790,3 +2041,31 @@ class GeneralItemReturnToProviderSerializer(serializers.Serializer):
 class AddGeneralItemSerializer(serializers.Serializer):
     batch_id = serializers.IntegerField(required=True)
     quantity = serializers.IntegerField(required=True, min_value=1)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 3 (R7, D16, D37): what a NURSE (or doctor, via the clinical list) may see of a supply item.
+# EXPLICIT fields only — never cost price (MOP), MRP, GST, value or any batch price. Items that are price-pending
+# simply show no usable stock; the nurse is never told why.
+# ─────────────────────────────────────────────────────────────────────────────
+class NurseSupplySerializer(serializers.Serializer):
+    item_id = serializers.IntegerField()
+    name = serializers.CharField()
+    category_display = serializers.CharField(source='get_category_display')
+    unit = serializers.CharField()
+    unit_display = serializers.CharField(source='get_unit_display')
+    available_quantity = serializers.SerializerMethodField()
+    out_of_stock = serializers.SerializerMethodField()
+    selectable = serializers.SerializerMethodField()
+
+    def _a(self, obj):
+        return (self.context.get('availability') or {}).get(obj.pk, {'available_quantity': 0, 'out_of_stock': True})
+
+    def get_available_quantity(self, obj):
+        return self._a(obj)['available_quantity']
+
+    def get_out_of_stock(self, obj):
+        return self._a(obj)['out_of_stock']
+
+    def get_selectable(self, obj):
+        return not self._a(obj)['out_of_stock']
+

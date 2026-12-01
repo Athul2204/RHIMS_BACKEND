@@ -16,6 +16,7 @@ from .views import (
 
 # Import views module for function-based endpoints
 from . import views
+from . import stay_views
 
 
 urlpatterns = [
@@ -37,6 +38,15 @@ urlpatterns = [
     path('consultations/', ConsultationListView.as_view(), name='consultation-list'),
     path('consultations/<int:consultation_id>/', ConsultationDetailView.as_view(), name='consultation-detail'),
     path('consultations/<int:consultation_id>/timeline/', ConsultationTimelineView.as_view(), name='consultation-timeline'),
+
+    # ─────────────────────────────────────────────
+    # STAYS — Observation / In-Patient (Stage 1)
+    # ─────────────────────────────────────────────
+    path('consultations/<int:consultation_id>/observe/', stay_views.ConsultationObserveView.as_view(), name='consultation-observe'),
+    path('consultations/<int:consultation_id>/admit/', stay_views.ConsultationAdmitView.as_view(), name='consultation-admit'),
+    path('stays/', stay_views.StayListView.as_view(), name='stay-list'),
+    path('stays/<int:stay_id>/', stay_views.StayDetailView.as_view(), name='stay-detail'),
+    path('stays/<int:stay_id>/convert-to-ip/', stay_views.StayConvertToIPView.as_view(), name='stay-convert-to-ip'),
 
     # ─────────────────────────────────────────────
     # PRESCRIPTIONS

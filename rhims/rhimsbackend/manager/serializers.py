@@ -23,6 +23,12 @@ from doctor.models import DoctorProfile as EmrDoctorProfile
 from administration.models import Branch
 
 
+def _branch_runs_lab(branch):
+    """Stage 8 (D53): does the hospital run the lab at this branch? (lazy import keeps the app graph acyclic)"""
+    from pharmacist.stay_lab import branch_runs_lab
+    return branch_runs_lab(branch)
+
+
 def _staff_profile_display_name(staff_profile):
     """
     Safely resolve a display name for a StaffProfile's linked user.
@@ -263,9 +269,9 @@ class SalaryRecordSerializer(serializers.ModelSerializer):
         # Lab Technicians are only issued login credentials to mark attendance
         # and record their work — the hospital does not pay their salary
         # through this system, so no salary record may be created for them.
-        if sp and sp.role == "Lab Technician":
+        if sp and sp.role == "Lab Technician" and not _branch_runs_lab(sp.branch):
             raise serializers.ValidationError(
-                "Lab Technicians are not paid through the hospital's salary system."
+                "This branch's lab is run by a third party, so its lab staff are not paid through the hospital's salary system."
             )
 
         # Salary figures are typed in manually by the manager and locked

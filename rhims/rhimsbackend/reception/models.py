@@ -329,6 +329,7 @@ class ConsultationBill(models.Model):
 
     PAYMENT_METHOD_CHOICES = [
         ('CASH', 'Cash'),
+        ('CARD', 'Card'),
         ('UPI', 'UPI'),
     ]
 
@@ -742,6 +743,7 @@ class ConsultationPreBooking(models.Model):
 
     PAYMENT_METHOD_CHOICES = [
         ('CASH', 'Cash'),
+        ('CARD', 'Card'),
         ('UPI', 'UPI'),
     ]
 
@@ -1012,3 +1014,85 @@ class ConsultationPreBooking(models.Model):
 
     def __str__(self):
         return f"PreBooking #{self.prebooking_id} — {self.get_patient_name()} [{self.status}]"
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Stage 6C — change due (INTERNAL ONLY: never printed, R15)
+# ═══════════════════════════════════════════════════════════════════
+class ChangeDue(models.Model):
+    """Excess CASH handed over by a patient. Only the bill amount is applied; the excess is remembered here until settled."""
+    STATUS_CHOICES = [('PENDING', 'Pending'), ('RETURNED', 'Returned'), ('ADJUSTED', 'Adjusted'), ('WRITTEN_OFF', 'Written off')]
+
+    change_due_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='change_dues')
+    patient = models.ForeignKey('reception.Patient', on_delete=models.SET_NULL, null=True, blank=True, related_name='change_dues')
+    walkin_name = models.CharField(max_length=300, blank=True, default='')
+    # Source of the payment (exactly one is normally set)
+    consultation_bill = models.ForeignKey('reception.ConsultationBill', on_delete=models.SET_NULL, null=True, blank=True, related_name='change_dues')
+    prebooking = models.ForeignKey('reception.ConsultationPreBooking', on_delete=models.SET_NULL, null=True, blank=True, related_name='change_dues')
+    pharmacy_bill = models.ForeignKey('pharmacist.PharmacyBill', on_delete=models.SET_NULL, null=True, blank=True, related_name='change_dues')
+    payment = models.ForeignKey('pharmacist.Payment', on_delete=models.SET_NULL, null=True, blank=True, related_name='change_dues')
+    amount_received = models.DecimalField(max_digits=12, decimal_places=2)
+    bill_amount = models.DecimalField(max_digits=12, decimal_places=2, help_text='The amount actually applied to the bill / ledger.')
+    change_due = models.DecimalField(max_digits=12, decimal_places=2)
+    returned_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    adjusted_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    written_off_amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    status = models.CharField(max_length=12, choices=STATUS_CHOICES, default='PENDING', db_index=True)
+    collected_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    collected_at = models.DateTimeField(default=timezone.now, editable=False)
+    settled_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    settled_at = models.DateTimeField(null=True, blank=True)
+    note = models.CharField(max_length=300, blank=True, default='')
+
+    class Meta:
+        ordering = ['-change_due_id']
+        constraints = [
+            models.CheckConstraint(condition=models.Q(change_due__gt=0), name='changedue_positive'),
+            models.CheckConstraint(condition=models.Q(returned_amount__gte=0, adjusted_amount__gte=0, written_off_amount__gte=0), name='changedue_parts_nonneg'),
+            models.CheckConstraint(condition=models.Q(returned_amount__lte=models.F('change_due') - models.F('adjusted_amount') - models.F('written_off_amount')),
+                                   name='changedue_returned_within'),
+            models.CheckConstraint(condition=models.Q(adjusted_amount__lte=models.F('change_due') - models.F('returned_amount') - models.F('written_off_amount')),
+                                   name='changedue_adjusted_within'),
+            models.CheckConstraint(condition=models.Q(written_off_amount__lte=models.F('change_due') - models.F('returned_amount') - models.F('adjusted_amount')),
+                                   name='changedue_writeoff_within'),
+        ]
+
+    @property
+    def remaining(self):
+        return self.change_due - self.returned_amount - self.adjusted_amount - self.written_off_amount
+
+
+class ChangeDueSettlement(models.Model):
+    """One cash hand-back or one manager write-off (every settlement step is kept)."""
+    ACTION_CHOICES = [('RETURNED', 'Returned'), ('WRITTEN_OFF', 'Written off')]
+    settlement_id = models.AutoField(primary_key=True)
+    change_due = models.ForeignKey(ChangeDue, on_delete=models.PROTECT, related_name='settlements')
+    action = models.CharField(max_length=12, choices=ACTION_CHOICES)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    note = models.CharField(max_length=300, blank=True, default='')
+    by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    at = models.DateTimeField(default=timezone.now, editable=False)
+    client_key = models.CharField(max_length=64, null=True, blank=True, unique=True)
+
+    class Meta:
+        ordering = ['settlement_id']
+
+
+class ChangeDueAdjustment(models.Model):
+    """Part of a change due used against a later payment (no cash moves)."""
+    adjustment_id = models.AutoField(primary_key=True)
+    change_due = models.ForeignKey(ChangeDue, on_delete=models.PROTECT, related_name='adjustments')
+    pharmacy_bill = models.ForeignKey('pharmacist.PharmacyBill', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    consultation_bill = models.ForeignKey('reception.ConsultationBill', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    prebooking = models.ForeignKey('reception.ConsultationPreBooking', on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    payment = models.ForeignKey('pharmacist.Payment', on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+                                help_text='The ledger payment (bill) or deposit this adjustment created.')
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    at = models.DateTimeField(default=timezone.now, editable=False)
+    client_key = models.CharField(max_length=64, null=True, blank=True, unique=True)
+
+    class Meta:
+        ordering = ['adjustment_id']
+        constraints = [models.CheckConstraint(condition=models.Q(amount__gt=0), name='changedue_adj_positive')]

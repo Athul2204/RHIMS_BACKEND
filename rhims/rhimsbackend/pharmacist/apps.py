@@ -27,10 +27,16 @@ class PharmacistConfig(AppConfig):
             GeneralItemStockLog, GeneralItemStockAlert,
             PharmacyBillBatchAssignment, PharmacyBillMedicineItem,
             PharmacyBillProcedureItem, PharmacyBillGeneralItem,
+            IdempotencyKey, PatientContainer, PatientContainerDose,
+            PharmacyBillAdministeredItem, PharmacyBillSupplyItem, ReconciliationRun, ReceiptCounter,
         )
+        # Stage 4: the new bedside tables write their own explicit, two-actor AuditLog entries (R8), so the generic
+        # one-actor signal is excluded for all of them.
         register_audit_signals(self, exclude=(
             MedicineStockLog, StockAlert, SupplyUsageLog, SupplyStockAlert,
             GeneralItemStockLog, GeneralItemStockAlert,
             PharmacyBillBatchAssignment, PharmacyBillMedicineItem,
             PharmacyBillProcedureItem, PharmacyBillGeneralItem,
+            IdempotencyKey, PatientContainer, PatientContainerDose,
+            PharmacyBillAdministeredItem, PharmacyBillSupplyItem, ReconciliationRun, ReceiptCounter,
         ))

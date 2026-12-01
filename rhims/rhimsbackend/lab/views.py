@@ -603,26 +603,17 @@ class LabRequestCreateView(SafeAPIView):
 
             # Auto-update consultation status to LAB_REQUESTED
             try:
-                from doctor.models import Consultation, ConsultationStatus
-                consultation = lab_request.consultation
-                if consultation and consultation.status == ConsultationStatus.STARTED:
-                    consultation.status = ConsultationStatus.LAB_REQUESTED
-                    consultation.save(update_fields=['status'])
+                from doctor.models import ConsultationStatus
+                from doctor.services.consultation_status import apply_lab_status
+                apply_lab_status(
+                    lab_request.consultation, ConsultationStatus.LAB_REQUESTED,
+                    only_from=(ConsultationStatus.STARTED,),
+                )
             except Exception:
                 pass
 
-            items = lab_request.items.select_related('test', 'ordered_as_group').all()
-            subtotal = calculate_lab_subtotal(items)
-            bill = LabBill.objects.create(
-                lab_request=lab_request,
-                patient=lab_request.patient,
-                subtotal=subtotal,
-                discount=0,
-                paid_amount=0,
-                payment_method='NONE',
-                billed_by=request.user,
-                notes='Auto-generated on lab request creation.',
-            )
+            from lab.billing import ensure_lab_bill                 # Task 2: the one shared bill-maker
+            bill, _created = ensure_lab_bill(lab_request, request.user)
 
             response_data = LabRequestSerializer(lab_request).data
             response_data['bill'] = LabBillSerializer(bill).data
@@ -1168,7 +1159,8 @@ class LabRequestStatusUpdateView(APIView):
                     },
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            if bill.payment_status != BillPaymentStatus.PAID:
+            from pharmacist.stay_lab import is_billed_to_stay     # Stage 8 (D53): a bill billed to the stay counts as cleared
+            if bill.payment_status != BillPaymentStatus.PAID and not is_billed_to_stay(bill):
                 return Response(
                     {
                         'error': (
@@ -1240,31 +1232,18 @@ class LabRequestStatusUpdateView(APIView):
                     ]
                 )
 
-        # Sync consultation status based on lab progress
+        # Sync consultation status based on lab progress. The helper refuses stay,
+        # discharge, completed and cancelled consultations (Task 1).
         try:
-            from doctor.models import Consultation, ConsultationStatus
+            from doctor.models import ConsultationStatus
+            from doctor.services.consultation_status import apply_lab_status, lab_requests_all_delivered
             consultation = lab_request.consultation
-            if consultation and consultation.status != ConsultationStatus.COMPLETED:
-                if new_status in (
-                    LabRequestStatus.SAMPLE_COLLECTED,
-                    LabRequestStatus.PROCESSING,
-                ):
-                    if consultation.status != ConsultationStatus.WAITING_FOR_LAB:
-                        consultation.status = ConsultationStatus.WAITING_FOR_LAB
-                        consultation.save(update_fields=['status'])
+            if consultation:
+                if new_status in (LabRequestStatus.SAMPLE_COLLECTED, LabRequestStatus.PROCESSING):
+                    apply_lab_status(consultation, ConsultationStatus.WAITING_FOR_LAB)
                 elif new_status == LabRequestStatus.DELIVERED:
-                    # All lab requests for this consultation must be DELIVERED
-                    # before moving to LAB_COMPLETED
-                    all_requests = consultation.lab_requests.exclude(
-                        request_id=lab_request.request_id
-                    )
-                    all_delivered = all(
-                        r.status == LabRequestStatus.DELIVERED
-                        for r in all_requests
-                    )
-                    if all_delivered:
-                        consultation.status = ConsultationStatus.LAB_COMPLETED
-                        consultation.save(update_fields=['status'])
+                    if lab_requests_all_delivered(consultation, exclude_request_id=lab_request.request_id):
+                        apply_lab_status(consultation, ConsultationStatus.LAB_COMPLETED)
         except Exception:
             pass
 
@@ -1640,6 +1619,12 @@ class LabBillDetailView(SafeAPIView):
         # settled — matches the frontend's isLocked check (LabBillsPage.jsx)
         # and PharmacyBill's SetBillDiscountView, but must also be enforced
         # here since the frontend lock is UI-only.
+        from pharmacist.stay_lab import is_locked_to_bill          # Stage 8 (D53)
+        if 'discount' in request.data and is_locked_to_bill(bill):
+            return Response(
+                {'discount': 'This lab bill is already on the patient\'s discharge bill; its amount can no longer change.'},
+                status=status.HTTP_409_CONFLICT,
+            )
         if 'discount' in request.data and bill.payment_status == BillPaymentStatus.PAID:
             return Response(
                 {
@@ -2119,16 +2104,8 @@ class LabBillGenerateView(SafeAPIView):
             bill = existing_bill
             message = 'Lab bill recalculated.'
         else:
-            bill = LabBill.objects.create(
-                lab_request=lab_request,
-                patient=lab_request.patient,
-                subtotal=subtotal,
-                discount=0,
-                paid_amount=0,
-                payment_method='NONE',
-                billed_by=request.user,
-                notes='Generated via bill/generate endpoint.',
-            )
+            from lab.billing import ensure_lab_bill                 # Task 2: the one shared bill-maker
+            bill, _created = ensure_lab_bill(lab_request, request.user, notes='Generated via bill/generate endpoint.')
             message = 'Lab bill generated.'
 
         return Response(
@@ -2164,6 +2141,14 @@ class LabBillPayView(SafeAPIView):
             return Response(
                 {'error': 'Bill is already marked as PAID.'},
                 status=status.HTTP_400_BAD_REQUEST
+            )
+
+        from pharmacist.stay_lab import is_billed_to_stay          # Stage 8 (D53): collected once, on the patient's discharge bill
+        if is_billed_to_stay(bill):
+            return Response(
+                {'error': 'This lab bill is billed to the patient\'s hospital stay and is paid on the discharge bill. '
+                          'Do not collect it here.', 'code': 'billed_to_stay'},
+                status=status.HTTP_409_CONFLICT
             )
 
         serializer = LabBillPaySerializer(

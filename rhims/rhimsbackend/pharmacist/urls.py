@@ -15,6 +15,20 @@ from django.urls import path
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework.response import Response
 
+from .purchase_views import (
+    PurchaseBillListCreateView, PurchaseBillDetailView, PurchaseBillItemView, PurchaseBillSubmitView,
+    PurchaseBillWithdrawView, PurchaseBillReopenView, PurchaseBillApproveView, PurchaseBillRejectView,
+    PurchaseReturnListCreateView, PurchaseReturnDetailView, PurchaseReturnItemView, PurchaseReturnSubmitView,
+    PurchaseReturnWithdrawView, PurchaseReturnReopenView, PurchaseReturnApproveView, PurchaseReturnRejectView,
+    ReturnEligibleBatchesView,
+)
+from .stay_bill_views import BillDocumentView, GenerateFinalView, IssueBillView, StayAccountView, StayListView
+from .reconciliation_views import ReconciliationHistoryView, ReconciliationLatestView, ReconciliationRunNowView
+from .waiver_views import DischargeBoardView, WaiverDecisionView, WaiverListCreateView
+from .usage_views import UsageAddItemView, UsageByItemView, UsagePatientDetailView, UsagePatientListView
+from .bedside_views import (
+    StockReconciliationView, TreatmentBillDetailView, TreatmentBillListView, TreatmentLineVoidView,
+)
 from .views import (
     # Dashboard
     DashboardSummaryView,
@@ -83,6 +97,11 @@ from .views import (
     SupplyItemDetailView,
     SupplyItemUpdateView,
     AddStockView,
+    SupplyPricePendingListView,
+    SupplyBatchPriceView,
+    SupplyBulkPriceView,
+    SupplyBillableReviewView,
+    SupplyBulkBillableView,
     UseStockView,
     SupplyBatchDetailView,
     ReturnToProviderView,
@@ -134,6 +153,12 @@ def medicine_return_to_provider_dispatcher(request, *args, **kwargs):
     return Response({'error': 'Method not allowed'}, status=405)
 
 
+from pharmacist.payment_views import (
+    ApplyDepositView, BillPaymentsView, CancelRefundView, CollectionsReportView, RefundDepositView, PayView, ReceiptView, ReconcileView, RefundDecisionView,
+    RefundRequestListView, SettleView, SettlementPageView,
+    CreditAccountDetailView, CreditAccountListView, CreditDecisionView, CreditOutstandingView, CreditPayView, CreditReconcileView, CreditRequestView,
+)
+
 urlpatterns = [
 
     # ────────────────────────────────────────────────────────────────────────
@@ -175,6 +200,31 @@ urlpatterns = [
     path('medicines/<int:pk>/update/', 
          MedicineUpdateView.as_view(), 
          name='medicine-update'),
+
+
+    # ────────────────────────────────────────────────────────────────────────
+    # BILL-BASED STOCK WORKFLOW  (pharmacist builds a bill -> manager approves -> stock updates)
+    # ────────────────────────────────────────────────────────────────────────
+    path('purchase-bills/',                                 PurchaseBillListCreateView.as_view(), name='purchase-bill-list'),
+    path('purchase-bills/<int:pk>/',                        PurchaseBillDetailView.as_view(),     name='purchase-bill-detail'),
+    path('purchase-bills/<int:pk>/items/',                  PurchaseBillItemView.as_view(),       name='purchase-bill-item-add'),
+    path('purchase-bills/<int:pk>/items/<int:item_id>/',    PurchaseBillItemView.as_view(),       name='purchase-bill-item'),
+    path('purchase-bills/<int:pk>/submit/',                 PurchaseBillSubmitView,               name='purchase-bill-submit'),
+    path('purchase-bills/<int:pk>/withdraw/',               PurchaseBillWithdrawView,             name='purchase-bill-withdraw'),
+    path('purchase-bills/<int:pk>/reopen/',                 PurchaseBillReopenView,               name='purchase-bill-reopen'),
+    path('purchase-bills/<int:pk>/approve/',                PurchaseBillApproveView,              name='purchase-bill-approve'),
+    path('purchase-bills/<int:pk>/reject/',                 PurchaseBillRejectView,               name='purchase-bill-reject'),
+
+    path('purchase-returns/',                               PurchaseReturnListCreateView.as_view(), name='purchase-return-list'),
+    path('purchase-returns/eligible-batches/',              ReturnEligibleBatchesView.as_view(),    name='purchase-return-eligible-batches'),
+    path('purchase-returns/<int:pk>/',                      PurchaseReturnDetailView.as_view(),     name='purchase-return-detail'),
+    path('purchase-returns/<int:pk>/items/',                PurchaseReturnItemView.as_view(),       name='purchase-return-item-add'),
+    path('purchase-returns/<int:pk>/items/<int:item_id>/',  PurchaseReturnItemView.as_view(),       name='purchase-return-item'),
+    path('purchase-returns/<int:pk>/submit/',               PurchaseReturnSubmitView,               name='purchase-return-submit'),
+    path('purchase-returns/<int:pk>/withdraw/',             PurchaseReturnWithdrawView,             name='purchase-return-withdraw'),
+    path('purchase-returns/<int:pk>/reopen/',               PurchaseReturnReopenView,               name='purchase-return-reopen'),
+    path('purchase-returns/<int:pk>/approve/',              PurchaseReturnApproveView,              name='purchase-return-approve'),
+    path('purchase-returns/<int:pk>/reject/',               PurchaseReturnRejectView,               name='purchase-return-reject'),
 
     # ────────────────────────────────────────────────────────────────────────
     # BATCHES
@@ -391,6 +441,13 @@ urlpatterns = [
          AddStockView.as_view(),
          name='supply-add-stock'),
 
+    # Stage 3 — repricing
+    path('supplies/price-pending/', SupplyPricePendingListView.as_view(), name='supply-price-pending'),
+    path('supplies/price-pending/bulk/', SupplyBulkPriceView.as_view(), name='supply-price-bulk'),
+    path('supplies/batches/<int:batch_id>/price/', SupplyBatchPriceView.as_view(), name='supply-batch-price'),
+    path('supplies/billable-review/', SupplyBillableReviewView.as_view(), name='supply-billable-review'),
+    path('supplies/items/bulk-billable/', SupplyBulkBillableView.as_view(), name='supply-bulk-billable'),
+
     path('supplies/items/<int:item_id>/use/',
          UseStockView.as_view(),
          name='supply-use-stock'),
@@ -473,4 +530,53 @@ urlpatterns = [
     path('general-item-returns/',
          GeneralItemReturnListView.as_view(),
          name='general-item-return-list'),
+
+    # ── Stage 4: nurse-recorded (bedside) treatment bills ──────────────────────
+    # ── Stage 6A: stay account, interim / discharge bills, print data ─────────
+    path('stay-bills/stays/', StayListView.as_view(), name='stay-bill-stays'),
+    path('stay-bills/stays/<int:consultation_id>/', StayAccountView.as_view(), name='stay-bill-account'),
+    path('stay-bills/stays/<int:consultation_id>/generate-final/', GenerateFinalView.as_view(), name='stay-bill-generate-final'),
+    path('stay-bills/<int:bill_id>/document/', BillDocumentView.as_view(), name='stay-bill-document'),
+    path('stay-bills/<int:bill_id>/issue/', IssueBillView.as_view(), name='stay-bill-issue'),
+    # ── Stage 6B: payment ledger, settlement, receipts, cancel-and-refund ──────
+    path('payments/pay/', PayView.as_view(), name='payment-pay'),
+    path('payments/settle/', SettleView.as_view(), name='payment-settle'),
+    path('payments/settlement/<int:consultation_id>/', SettlementPageView.as_view(), name='payment-settlement'),
+    path('payments/bill/<int:bill_id>/', BillPaymentsView.as_view(), name='payment-bill'),
+    path('payments/receipt/<int:payment_id>/', ReceiptView.as_view(), name='payment-receipt'),
+    path('payments/apply-deposit/', ApplyDepositView.as_view(), name='payment-apply-deposit'),
+    path('payments/refund-deposit/', RefundDepositView.as_view(), name='payment-refund-deposit'),
+    path('payments/collections/', CollectionsReportView.as_view(), name='payment-collections'),
+    path('payments/reconcile/', ReconcileView.as_view(), name='payment-reconcile'),
+    path('bills/<int:bill_id>/cancel-refund/', CancelRefundView.as_view(), name='bill-cancel-refund'),
+    path('refund-requests/', RefundRequestListView.as_view(), name='refund-request-list'),
+    path('refund-requests/<int:request_id>/<str:decision>/', RefundDecisionView.as_view(), name='refund-request-decide'),
+    path('treatment-bills/', TreatmentBillListView.as_view(), name='treatment-bill-list'),
+    path('treatment-bills/<int:bill_id>/', TreatmentBillDetailView.as_view(), name='treatment-bill-detail'),
+    path('treatment-lines/<str:kind>/<int:line_id>/void/', TreatmentLineVoidView.as_view(), name='treatment-line-void'),
+
+    # ── Stage 7: patient-wise Usage tab ────────────────────────────────────────
+    path('usage/patients/', UsagePatientListView.as_view(), name='usage-patient-list'),
+    path('usage/patients/<int:consultation_id>/', UsagePatientDetailView.as_view(), name='usage-patient-detail'),
+    path('usage/patients/<int:consultation_id>/add-item/', UsageAddItemView.as_view(), name='usage-add-item'),
+    path('usage/by-item/', UsageByItemView.as_view(), name='usage-by-item'),
+
+    # ── Stage 8: manager waiver + discharge board ──────────────────────────────
+    path('waivers/', WaiverListCreateView.as_view(), name='waiver-list'),
+    path('waivers/<int:request_id>/<str:decision>/', WaiverDecisionView.as_view(), name='waiver-decide'),
+    path('discharge/pending/', DischargeBoardView.as_view(), name='discharge-board'),
+    path('stock-reconciliation/', StockReconciliationView.as_view(), name='stock-reconciliation'),
+    # Stage 9: nightly + on-demand reconciliation runs
+    path('reconciliation/', ReconciliationLatestView.as_view(), name='reconciliation-latest'),
+    path('reconciliation/history/', ReconciliationHistoryView.as_view(), name='reconciliation-history'),
+    path('reconciliation/run-now/', ReconciliationRunNowView.as_view(), name='reconciliation-run-now'),
+
+    # ── Stage 6D: manager-approved credit ──────────────────────────────────────
+    path('credit/requests/', CreditRequestView.as_view(), name='credit-request-list'),
+    path('credit/requests/<int:request_id>/<str:decision>/', CreditDecisionView.as_view(), name='credit-request-decide'),
+    path('credit/accounts/', CreditAccountListView.as_view(), name='credit-account-list'),
+    path('credit/accounts/<int:account_id>/', CreditAccountDetailView.as_view(), name='credit-account-detail'),
+    path('credit/accounts/<int:account_id>/pay/', CreditPayView.as_view(), name='credit-account-pay'),
+    path('credit/reports/outstanding/', CreditOutstandingView.as_view(), name='credit-outstanding'),
+    path('credit/reports/reconcile/', CreditReconcileView.as_view(), name='credit-reconcile'),
 ]

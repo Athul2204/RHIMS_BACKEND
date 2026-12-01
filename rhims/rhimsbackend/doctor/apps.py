@@ -20,7 +20,9 @@ class DoctorConfig(AppConfig):
         #     parent Prescription — the Prescription's own CREATE/UPDATE
         #     entry already covers it.
         from administration.audit import register_audit_signals
-        from .models import DoctorProfile, ConsultationTimeline, PrescriptionItem
+        # Stay is excluded too: the stay engine writes its own explicit,
+        # reason-bearing AuditLog entries (start/admit/convert).
+        from .models import DoctorProfile, ConsultationTimeline, PrescriptionItem, Stay
         register_audit_signals(self, exclude=(
-            DoctorProfile, ConsultationTimeline, PrescriptionItem,
+            DoctorProfile, ConsultationTimeline, PrescriptionItem, Stay,
         ))

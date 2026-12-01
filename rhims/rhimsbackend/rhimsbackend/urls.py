@@ -9,6 +9,8 @@ urlpatterns = [
     path("api/administration/", include("administration.urls")),
     path("api/reception/", include("reception.urls")),
     path("api/doctor/", include("doctor.urls")),
+    path("api/nurse/", include("nurse.urls")),
+    path("api/clinical/", include("clinical.urls")),
     path("api/pharmacist/", include("pharmacist.urls")),
     path("api/lab/", include("lab.urls")),
     path("api/manager/", include("manager.urls")),

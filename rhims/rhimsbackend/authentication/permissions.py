@@ -184,6 +184,36 @@ class IsAdminOrLabTechnician(BasePermission):
         return _get_role(request.user) in ("admin", "labtechnician")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# NURSE PERMISSION SUMMARY — the single place this is written down (D3, D4,
+# D36, D69). Later stages implement the "can" items; every item under
+# "cannot" must stay denied. Nurses are branch-scoped and never see prices.
+# ─────────────────────────────────────────────────────────────────────────────
+NURSE_PERMISSIONS = {
+    "can": [
+        "view the branch's stays/patients",
+        "complete tasks, record vitals and notes",
+        "add procedures (flagged nurse-added, D36)",
+        "use items from the supply/medicine master",
+        "log doctor visits",
+        "co-sign controlled drugs (a different user from the giver)",
+    ],
+    "cannot": [
+        "see prices (MOP or MRP)",
+        "create medicine orders",
+        "void other people's entries",
+        "open billing, reception, pharmacy or manager pages",
+    ],
+}
+
+
+class IsNurse(BasePermission):
+    message = "Access denied. Nurse role required."
+
+    def has_permission(self, request, view):
+        return _get_role(request.user) == "nurse"
+
+
 class IsAdminOrDoctorOrLabTechnician(BasePermission):
     """
     For clinical lab data: requests, results, reports, patient lab history.
@@ -254,6 +284,22 @@ class IsAdminOrManager(BasePermission):
         role = _get_role(request.user)
         _resolve_manager_branch_if_manager(request, role)
         return role in ("admin", "manager")
+
+
+class IsManagerOrGroupAdmin(BasePermission):
+    """
+    Stage 8D (Lab Money): a Manager, or a GROUP admin (superuser / is_group_admin). A branch-scoped Admin is NOT enough:
+    branch money pages are for the manager who runs the branch, or the group owner.
+    """
+    message = "Access denied. Manager or group admin role required."
+
+    def has_permission(self, request, view):
+        from authentication.utils import is_group_admin_user
+        role = _get_role(request.user)
+        _resolve_manager_branch_if_manager(request, role)
+        if role == "manager":
+            return True
+        return role == "admin" and is_group_admin_user(request.user)
 
 
 class IsAdminOrManagerOrPharmacistRead(BasePermission):

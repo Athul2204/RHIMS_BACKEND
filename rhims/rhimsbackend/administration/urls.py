@@ -13,7 +13,7 @@ from .views import (
     CommonReceptionistDeactivateView, CommonReceptionistReactivateView,
     CommonPharmacistListView, CommonPharmacistDetailView,
     CommonPharmacistDeactivateView, CommonPharmacistReactivateView,
-    ProcedureListView, ProcedureDetailView,
+    ProcedureListView, ProcedureDetailView, ProcedureMedicineOptionsView,
     BillingDepartmentListView, BillingDepartmentDetailView,
     AuditLogListView,
     ReceptionistSelfView, PharmacistSelfView,
@@ -72,6 +72,7 @@ urlpatterns = [
     # ── Procedures ───────────────────────────────────────────────
     path("procedures/",                   ProcedureListView.as_view(),   name="procedure-list"),
     path("procedures/<int:pk>/",          ProcedureDetailView.as_view(), name="procedure-detail"),
+    path("procedure-medicines/",         ProcedureMedicineOptionsView.as_view(), name="procedure-medicine-options"),
 
     # ── Billing Departments ─────────────────────────────────────────
     path("billing-departments/",          BillingDepartmentListView.as_view(),   name="billing-department-list"),

@@ -26,6 +26,13 @@ class ConsultationStatus(models.TextChoices):
     FOLLOWUP_REQUIRED = 'FOLLOWUP_REQUIRED', 'Follow-up Required'
     COMPLETED = 'COMPLETED', 'Completed'
     CANCELLED = 'CANCELLED', 'Cancelled'
+    # Stage 1: set by the Stay engine (doctor/services/stay_engine.py) while
+    # a patient is under observation / admitted as an in-patient.
+    UNDER_OBSERVATION = 'UNDER_OBSERVATION', 'Under Observation'
+    ADMITTED = 'ADMITTED', 'Admitted'
+    # Stage 8 (H1): the doctor started a discharge. Not an "active" state, so new orders / usage / charges are frozen
+    # while the bill is settled; pending tasks can still be resolved.
+    DISCHARGE_INITIATED = 'DISCHARGE_INITIATED', 'Discharge initiated'
 
 
 # ============================================================
@@ -358,6 +365,12 @@ class ConsultationTimeline(models.Model):
             ('NOTES_UPDATED', 'Notes Updated'),
             ('STATUS_CHANGED', 'Status Changed'),
             ('CANCELLED', 'Appointment Cancelled'),
+            ('OBSERVATION_STARTED', 'Put Under Observation'),
+            ('ADMITTED', 'Admitted as In-Patient'),
+            ('CONVERTED_TO_IP', 'Observation Converted to IP'),
+            ('DISCHARGE_INITIATED', 'Discharge Initiated'),
+            ('DISCHARGE_CANCELLED', 'Discharge Cancelled'),
+            ('DISCHARGED', 'Patient Discharged'),
             ('OTHER', 'Other Event'),
         ]
     )
@@ -528,7 +541,7 @@ class PrescriptionItem(models.Model):
         decimal_places=2,
         blank=True,
         null=True,
-        validators=[MinValueValidator(0.01)],
+        validators=[MinValueValidator(Decimal('0.01'))],
         help_text='Dose per administration (e.g. 1 tablet, 5 ml).'
     )
 
@@ -591,6 +604,13 @@ class PrescriptionItem(models.Model):
         null=True,
         help_text='Required when frequency is SOS/PRN (As Needed).',
     )
+
+    # Stage 2B (D57): a doctor who prescribes a medicine matching an active allergy must give a reason.
+    allergy_override_reason = models.TextField(blank=True, default='')
+    allergy_override_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    allergy_override_at = models.DateTimeField(null=True, blank=True)
 
     prn_reason_other = models.CharField(
         max_length=200,
@@ -798,3 +818,183 @@ class FollowUpReminder(models.Model):
 # ✅ PYTHON SYNTAX VALIDATED
 # ✅ READY FOR PRODUCTION
 # ============================================================
+
+# ============================================================
+# STAY (Observation / In-Patient) — Stage 1
+# ============================================================
+
+class StayType(models.TextChoices):
+    OBSERVATION = 'OBSERVATION', 'Observation'
+    IP = 'IP', 'In-Patient'
+
+
+class StayStatus(models.TextChoices):
+    ACTIVE = 'ACTIVE', 'Active'
+    CONVERTED = 'CONVERTED', 'Converted to IP'
+    DISCHARGED = 'DISCHARGED', 'Discharged'
+    LAMA = 'LAMA', 'Left Against Medical Advice'
+    REFERRED = 'REFERRED', 'Referred'
+    DECEASED = 'DECEASED', 'Deceased'
+
+
+class Stay(models.Model):
+    """
+    An Observation or In-Patient stay that starts from an OP Consultation
+    (same appointment, same reception ConsultationBill). The OP number stays
+    on the consultation; the stay carries its own OBS-/IP- number.
+
+    One ACTIVE stay per consultation. MySQL ignores conditional unique
+    constraints, so this is enforced with `active_key`: it holds the
+    consultation id while the stay is ACTIVE and NULL otherwise (MySQL
+    allows many NULLs in a unique column). It is kept in sync by save().
+    A stay belongs to one branch and is never transferred (D68).
+    """
+
+    stay_id = models.AutoField(primary_key=True)
+
+    branch = models.ForeignKey(
+        'administration.Branch',
+        on_delete=models.PROTECT,
+        related_name='stays',
+    )
+
+    stay_type = models.CharField(max_length=12, choices=StayType.choices)
+
+    stay_number = models.CharField(max_length=30, editable=False)
+
+    consultation = models.ForeignKey(
+        Consultation,
+        on_delete=models.PROTECT,
+        related_name='stays',
+    )
+
+    status = models.CharField(
+        max_length=12,
+        choices=StayStatus.choices,
+        default=StayStatus.ACTIVE,
+        db_index=True,
+    )
+
+    reason = models.TextField()
+
+    started_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='started_stays',
+    )
+
+    started_at = models.DateTimeField(default=timezone.now)
+    ended_at = models.DateTimeField(null=True, blank=True)
+
+    converted_from = models.ForeignKey(
+        'self',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='converted_to',
+    )
+
+    room_bed = models.CharField(max_length=100, blank=True, default='')
+
+    active_key = models.PositiveIntegerField(
+        null=True, blank=True, unique=True, editable=False,
+        help_text='= consultation_id while ACTIVE, NULL otherwise. Enforces one active stay per consultation.',
+    )
+
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-stay_id']
+        unique_together = [('branch', 'stay_number')]
+        indexes = [
+            models.Index(fields=['branch', 'status']),
+            models.Index(fields=['stay_type', 'status']),
+        ]
+
+    def save(self, *args, **kwargs):
+        self.active_key = self.consultation_id if self.status == StayStatus.ACTIVE else None
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and 'status' in update_fields:
+            kwargs['update_fields'] = list(set(update_fields) | {'active_key'})
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.stay_number} ({self.get_stay_type_display()}) - Consultation #{self.consultation_id}"
+
+
+# ============================================================
+# STAGE 8 — DISCHARGE (gate, summary)
+# ============================================================
+
+class DischargeOutcome(models.TextChoices):
+    DISCHARGED = 'DISCHARGED', 'Discharged'
+    LAMA = 'LAMA', 'Left Against Medical Advice'
+    REFERRED = 'REFERRED', 'Referred'
+    DECEASED = 'DECEASED', 'Deceased'
+
+
+class DischargeRequest(models.Model):
+    """
+    The doctor's decision to discharge a stay, with the chosen outcome (D66: every outcome follows the same payment gate).
+    INITIATED freezes new orders / charges (consultation status DISCHARGE_INITIATED, H1); COMPLETED ends the stay;
+    CANCELLED restores the earlier status. At most ONE open request per stay — `open_key` holds the stay id while
+    INITIATED and NULL otherwise (MySQL ignores conditional unique constraints, same trick as Stay.active_key).
+    """
+    STATUS_CHOICES = [('INITIATED', 'Initiated'), ('COMPLETED', 'Completed'), ('CANCELLED', 'Cancelled')]
+
+    request_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='discharge_requests')
+    stay = models.ForeignKey(Stay, on_delete=models.PROTECT, related_name='discharge_requests')
+    consultation = models.ForeignKey(Consultation, on_delete=models.PROTECT, related_name='discharge_requests')
+    outcome = models.CharField(max_length=12, choices=DischargeOutcome.choices)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='INITIATED', db_index=True)
+    previous_consultation_status = models.CharField(max_length=30)
+    open_key = models.PositiveIntegerField(null=True, blank=True, unique=True, editable=False)
+    note = models.CharField(max_length=300, blank=True, default='')
+    initiated_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    initiated_at = models.DateTimeField(default=timezone.now, editable=False)
+    completed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    completed_at = models.DateTimeField(null=True, blank=True)
+    cancelled_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    cancel_reason = models.CharField(max_length=300, blank=True, default='')
+
+    class Meta:
+        ordering = ['-request_id']
+
+    def save(self, *args, **kwargs):
+        self.open_key = self.stay_id if self.status == 'INITIATED' else None
+        uf = kwargs.get('update_fields')
+        if uf is not None and 'status' in uf:
+            kwargs['update_fields'] = list(set(uf) | {'open_key'})
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"Discharge #{self.request_id} ({self.outcome}) [{self.status}]"
+
+
+class DischargeSummary(models.Model):
+    """
+    Diagnosis, course, advice and follow-up for one stay. The discharge MEDICINES live in a normal FINAL Prescription
+    (D51) created through the doctor's existing prescription endpoints; this record only links it, so the pharmacy's
+    existing prescription -> bill -> dispense flow produces the prescribed-medicines bill.
+    """
+    summary_id = models.AutoField(primary_key=True)
+    stay = models.OneToOneField(Stay, on_delete=models.PROTECT, related_name='discharge_summary')
+    consultation = models.ForeignKey(Consultation, on_delete=models.PROTECT, related_name='discharge_summaries')
+    diagnosis = models.TextField()
+    course = models.TextField(help_text='Course in hospital.')
+    advice = models.TextField(blank=True, default='')
+    follow_up_date = models.DateField(null=True, blank=True)
+    prescription = models.ForeignKey(Prescription, on_delete=models.SET_NULL, null=True, blank=True, related_name='discharge_summaries')
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+    updated_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"Discharge summary for {self.stay}"
+

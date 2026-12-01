@@ -117,10 +117,14 @@ class BranchDetailView(AdminOnlyView):
             )
 
         branch = get_object_or_404(Branch, pk=pk)
+        from .serializers import _lab_operator_of
+        old_lab_operator = _lab_operator_of(branch)
         serializer = BranchSerializer(branch, data=request.data, partial=True)
         if serializer.is_valid():
+            new_lab_operator = serializer.validated_data.get("lab_operator", old_lab_operator)
             branch = serializer.save()
-            log_admin_action(request, "UPDATE", "Administration", branch, label=f"Branch {branch.code}")
+            log_admin_action(request, "UPDATE", "Administration", branch, label=f"Branch {branch.code}",
+                             extra=(f"lab operator changed {old_lab_operator} -> {new_lab_operator}" if new_lab_operator != old_lab_operator else ""))
             return Response(BranchSerializer(branch).data)
         return Response({"errors": serializer.errors}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -318,6 +322,7 @@ class AdminDashboardView(AdminOnlyView):
                 "pharmacists":     staff_qs.filter(role="Pharmacist").count(),
                 "doctors":         staff_qs.filter(role="Doctor").count(),
                 "lab_technicians": staff_qs.filter(role="Lab Technician").count(),
+                "nurses":          staff_qs.filter(role="Nurse").count(),
             },
             "guest_doctors": {
                 "total":  guest_qs.count(),
@@ -1036,6 +1041,25 @@ class ProcedureListView(APIView):
         return Response({"errors": s.errors}, status=status.HTTP_400_BAD_REQUEST)
 
 
+class ProcedureMedicineOptionsView(APIView):
+    """GET: the pharmacy medicines an admin / manager can attach to a procedure (injections first). Names only - no stock, no prices."""
+    permission_classes = [IsAdminOrManager]
+
+    def get(self, request):
+        from authentication.utils import scope_queryset_to_branch
+        from pharmacist.models import Medicine
+
+        qs = scope_queryset_to_branch(Medicine.objects.filter(is_active=True), request.user, branch_id=request.query_params.get("branch"))
+        search = request.query_params.get("search", "").strip()
+        if search:
+            qs = qs.filter(name__icontains=search)
+        rows = [
+            {"medicine_id": m.pk, "name": m.name, "strength": m.strength, "medicine_type": m.medicine_type}
+            for m in qs.order_by("name")[:60]
+        ]
+        return Response({"results": rows})
+
+
 class ProcedureDetailView(APIView):
     def get_permissions(self):
         if self.request.method == "GET":
@@ -1321,8 +1345,10 @@ class HospitalSettingsView(AdminOnlyView):
         settings = HospitalSettings.get(branch)
         serializer = HospitalSettingsSerializer(settings, data=request.data, partial=True)
         if serializer.is_valid():
+            old_lab = settings.lab_operator
             instance = serializer.save()
-            log_admin_action(request, "UPDATE", "Administration", instance, label=f"Hospital settings ({branch.code})")
+            log_admin_action(request, "UPDATE", "Administration", instance, label=f"Hospital settings ({branch.code})",
+                             extra=(f"lab operator changed {old_lab} -> {instance.lab_operator}" if instance.lab_operator != old_lab else ""))
             return Response({
                 'message': 'Hospital settings updated.',
                 'data': serializer.data,

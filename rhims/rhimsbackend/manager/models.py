@@ -691,6 +691,8 @@ class DealerTransaction(models.Model):
         ("MEDICINE_RETURN",    "Medicine return to provider"),
         ("SUPPLY_RETURN",      "Supply return"),
         ("GENERAL_ITEM_RETURN", "General item return"),
+        ("PURCHASE_BILL",       "Purchase bill (bill-based stock entry)"),
+        ("PURCHASE_RETURN_BILL", "Purchase return bill"),
         ("MANUAL",             "Manually entered"),
     ]
 
@@ -826,6 +828,7 @@ class HospitalExpense(models.Model):
         ("Supplies",    "Supplies"),
         ("Maintenance", "Maintenance"),
         ("Rent",        "Rent"),
+        ("Lab",         "Lab"),
         ("Other",       "Other"),
     ]
 
@@ -875,6 +878,7 @@ class OtherIncome(models.Model):
 
     CATEGORY_CHOICES = [
         ("LAB_COMMISSION", "Lab Commission"),
+        ("LAB_PARTNER_PAYMENT", "Lab partner payment"),
         ("DONATION",        "Donation"),
         ("OTHER",           "Other"),
     ]

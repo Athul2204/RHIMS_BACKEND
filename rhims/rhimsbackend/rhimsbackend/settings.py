@@ -5,6 +5,7 @@ Roles supported: Admin, Receptionist, Pharmacist, Doctor, Lab Technician
 
 from pathlib import Path
 import os
+import sys
 from datetime import timedelta
 
 try:
@@ -73,6 +74,8 @@ INSTALLED_APPS = [
     'lab',
     'pharmacist',
     'manager',
+    'nurse',
+    'clinical',
 ]
 
 MIDDLEWARE = [
@@ -395,3 +398,37 @@ if not DEBUG:
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True
     SECURE_CONTENT_TYPE_NOSNIFF = True
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 2 — clinical orders / nursing tasks
+# ─────────────────────────────────────────────────────────────────────────────
+# Stage 4 attaches stock deduction + billing to the task-completion hook (pharmacist.bedside).
+# ON by default: completing a give-now / treatment order (OP or IP) deducts stock and adds a bill line.
+# Set the env var to "False" to switch it off. The automated test-suite keeps the old default (off) so
+# tests that predate billing stay valid; tests that need billing use override_settings.
+_TESTING = "test" in sys.argv
+NURSE_ADMINISTRATION_BILLING_ENABLED = not _TESTING   # always ON outside tests: an env var must never let a nurse mark Done without billing/stock deduction# Route OP nurse-recorded charges (procedures, administered medicines, supplies) onto the normal
+# STANDARD pharmacy bill instead of a separate OP_TREATMENT bill.
+OP_NURSE_CHARGES_ON_PHARMACY_BILL = os.getenv("OP_NURSE_CHARGES_ON_PHARMACY_BILL", "True") == "True"
+# Stage 6A (D60 cutover): when True, nurse-recorded charges go on DAILY INTERIM bills (stays) / an OP_TREATMENT bill (OP)
+# instead of the single Stage-4 TREATMENT bill. ON by default (needed so OP charges reach the pharmacy bill); stays that already hold a Stage-4 TREATMENT
+# bill finish on the old process even after it is switched on.
+STAY_DAILY_BILLING_ENABLED = os.getenv("STAY_DAILY_BILLING_ENABLED", "False" if _TESTING else "True") == "True"
+
+# Stage 6B (D44): minutes after a bill is created during which the pharmacist may cancel and refund directly.
+# After it, a manager must approve. Measured from PharmacyBill.created_at; enforced on the server.
+REFUND_WINDOW_MINUTES = int(os.getenv("REFUND_WINDOW_MINUTES", "5"))
+# H6: how far back a nurse may set a given/done time without approval.
+MAX_BACKDATE_HOURS = int(os.getenv("MAX_BACKDATE_HOURS", "12"))
+# A PENDING task is "overdue" this many minutes after its due time.
+NURSE_TASK_OVERDUE_GRACE_MINUTES = int(os.getenv("NURSE_TASK_OVERDUE_GRACE_MINUTES", "30"))
+# Rolling horizon for generated tasks (D23).
+ORDER_TASK_HORIZON_HOURS = int(os.getenv("ORDER_TASK_HORIZON_HOURS", "24"))
+
+# Stock enters / returns to providers only through Stock Bills (manager-approved). Set to False ONLY as an
+# emergency switch back to the old one-batch-at-a-time endpoints.
+PHARMACY_REQUIRE_STOCK_BILLS = True
+
+# Dealer-ledger amount for approved purchase / return bills: True = the invoice total INCLUDING GST (what is
+# actually owed / credited); False = taxable value only (ex-GST).
+PURCHASE_LEDGER_INCLUDES_GST = True

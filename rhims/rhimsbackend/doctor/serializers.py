@@ -742,6 +742,31 @@ class ConsultationSerializer(serializers.ModelSerializer):
             logger.error(f"Error in get_lab_requests: {e}")
             return []
 
+    def validate_status(self, value):
+        """
+        Stage 1 guard. UNDER_OBSERVATION / ADMITTED are set only by the Stay
+        engine, and while a stay is ACTIVE the consultation's status is owned
+        by the stay (it becomes COMPLETED only at discharge, D25). A PATCH
+        that leaves the status unchanged is always allowed, so existing OP
+        behaviour is untouched.
+        """
+        from doctor.models import ConsultationStatus, Stay, StayStatus
+
+        current = self.instance.status if self.instance is not None else None
+        if value == current:
+            return value
+        if value in (ConsultationStatus.UNDER_OBSERVATION, ConsultationStatus.ADMITTED):
+            raise serializers.ValidationError(
+                "This status is set only by starting an Observation or admitting the patient."
+            )
+        if self.instance is not None and Stay.objects.filter(
+            consultation=self.instance, status=StayStatus.ACTIVE
+        ).exists():
+            raise serializers.ValidationError(
+                "This consultation has an active Observation/IP stay; its status is managed by the stay."
+            )
+        return value
+
     class Meta:
         model = Consultation
         fields = [
@@ -994,3 +1019,54 @@ class FollowUpReminderSerializer(serializers.ModelSerializer):
 # ✅ PYTHON SYNTAX VALIDATED
 # ✅ READY FOR PRODUCTION
 # =============================================================================
+
+# =============================================================================
+# STAY SERIALIZER (Stage 1) — Observation / In-Patient stays
+# Read-only: stays are created/changed only through doctor/services/stay_engine.py
+# =============================================================================
+
+from doctor.models import Stay  # noqa: E402
+
+
+class StaySerializer(serializers.ModelSerializer):
+    stay_type_display = serializers.CharField(source='get_stay_type_display', read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    consultation_status = serializers.CharField(source='consultation.status', read_only=True)
+    patient_id = serializers.IntegerField(source='consultation.patient_id', read_only=True)
+    patient_name = serializers.SerializerMethodField()
+    patient_mrd = serializers.SerializerMethodField()
+    patient_age = serializers.IntegerField(source='consultation.patient.age', read_only=True, allow_null=True)
+    patient_gender = serializers.CharField(source='consultation.patient.gender', read_only=True, allow_null=True)
+    op_number = serializers.SerializerMethodField()
+    doctor_fullname = serializers.SerializerMethodField()
+    started_by_name = serializers.SerializerMethodField()
+    converted_from_number = serializers.CharField(source='converted_from.stay_number', read_only=True, allow_null=True)
+
+    class Meta:
+        model = Stay
+        fields = [
+            'stay_id', 'stay_number', 'stay_type', 'stay_type_display',
+            'status', 'status_display', 'branch',
+            'consultation', 'consultation_status',
+            'patient_id', 'patient_name', 'patient_mrd', 'patient_age', 'patient_gender',
+            'op_number', 'doctor_fullname',
+            'reason', 'room_bed',
+            'started_by', 'started_by_name', 'started_at', 'ended_at',
+            'converted_from', 'converted_from_number',
+        ]
+        read_only_fields = fields
+
+    def get_patient_name(self, obj):
+        return safe_get_patient_name(obj.consultation.patient)
+
+    def get_patient_mrd(self, obj):
+        return safe_get_patient_mrd(obj.consultation.patient)
+
+    def get_op_number(self, obj):
+        return safe_get_op_number(obj.consultation)
+
+    def get_doctor_fullname(self, obj):
+        return obj.consultation.get_doctor_name()
+
+    def get_started_by_name(self, obj):
+        return safe_get_user_fullname(obj.started_by) if obj.started_by else ''

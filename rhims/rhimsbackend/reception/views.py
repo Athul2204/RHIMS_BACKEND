@@ -34,6 +34,7 @@ from .serializers import (
     ConsultationPreBookingWriteSerializer,
 )
 from authentication.permissions import IsAdminOrReceptionist
+from django.db import transaction as _tx
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,28 @@ logger = logging.getLogger(__name__)
 # ═════════════════════════════════════════════════════════════════════════════
 # PATIENT VIEWS
 # ═════════════════════════════════════════════════════════════════════════════
+
+
+def _change_plan(request, total, method, patient):
+    """Stage 6C: validate the optional amount_received / use_pending_change BEFORE any save. Returns (plan, error_response)."""
+    from clinical.services import ClinicalError
+    from reception import change_due as cdue
+    try:
+        return cdue.plan_legacy_payment(request.data, total, method, patient), None
+    except ClinicalError as exc:
+        return None, Response({"detail": str(exc), "code": exc.code, **exc.extra}, status=exc.status)
+
+
+def _change_apply(request, plan, branch, patient, **source):
+    """Stage 6C: record the adjustment / ChangeDue in the SAME transaction. Returns (notice, error_response)."""
+    from clinical.services import ClinicalError
+    from reception import change_due as cdue
+    try:
+        return cdue.apply_legacy_payment(request.user, plan, branch, patient, **source), None
+    except ClinicalError as exc:
+        _tx.set_rollback(True)
+        return None, Response({"detail": str(exc), "code": exc.code, **exc.extra}, status=exc.status)
+
 
 class CreatePatientView(CreateAPIView):
     """
@@ -399,6 +422,7 @@ class MarkBillPaidView(APIView):
     """
     permission_classes = [IsAuthenticated, IsAdminOrReceptionist]
 
+    @_tx.atomic
     def post(self, request, pk):
         from authentication.utils import scope_queryset_to_branch
 
@@ -406,6 +430,7 @@ class MarkBillPaidView(APIView):
             bill = (
                 scope_queryset_to_branch(ConsultationBill.objects.all(), request.user)
                 .select_related('patient')
+                .select_for_update()
                 .get(pk=pk)
             )
         except ConsultationBill.DoesNotExist:
@@ -432,6 +457,11 @@ class MarkBillPaidView(APIView):
             bill.upi_reference = upi_ref
         bill.payment_method = payment_method
 
+        # Stage 6C: optional `amount_received` (CASH only) and `use_pending_change`. Both absent = exactly the old behaviour.
+        change_plan, err = _change_plan(request, bill.total_amount, payment_method, bill.patient)
+        if err is not None:
+            return err
+
         # Mark as paid
         bill.payment_status = 'PAID'
 
@@ -454,6 +484,9 @@ class MarkBillPaidView(APIView):
         # was marked PAID. Saving first preserves the fee that was already
         # computed at bill-creation time.
         bill.save()
+        change_info, err = _change_apply(request, change_plan, bill.branch, bill.patient, consultation_bill=bill)
+        if err is not None:
+            return err
 
         # If registration fee was charged, mark patient as fee-paid permanently
         # so it is never charged again on any future bill for this MRD.
@@ -470,10 +503,11 @@ class MarkBillPaidView(APIView):
             bill.payment_method,
         )
 
-        return Response(
-            ConsultationBillSerializer(bill).data,
-            status=status.HTTP_200_OK,
-        )
+        data = ConsultationBillSerializer(bill).data
+        if change_info:
+            # ON-SCREEN notice only (R15): the print page re-reads the bill from its own endpoint, which never carries this.
+            data = {**data, 'change_due_notice': change_info}
+        return Response(data, status=status.HTTP_200_OK)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -974,14 +1008,26 @@ class ConsultationPreBookingListCreateView(APIView):
             data=request.data, context={'request': request}
         )
         if serializer.is_valid():
-            booking = serializer.save()
-            return Response(
-                {
+            # Stage 6C: "Pay now" at booking time is a payment too. amount_received / use_pending_change are optional;
+            # without them this is exactly the old behaviour. The ChangeDue is saved in the SAME transaction as the booking.
+            with _tx.atomic():
+                booking = serializer.save()
+                payload = {
                     'message': f'Prebooking #{booking.prebooking_id} created.',
                     'data': ConsultationPreBookingSerializer(booking).data,
-                },
-                status=status.HTTP_201_CREATED,
-            )
+                }
+                wants_change = request.data.get('amount_received') not in (None, '') or request.data.get('use_pending_change') not in (None, '', False)
+                if booking.payment_status == 'PAID' and wants_change:
+                    plan, err = _change_plan(request, booking.total_amount, booking.payment_method, booking.patient)
+                    if err is not None:
+                        _tx.set_rollback(True)
+                        return err
+                    notice, err = _change_apply(request, plan, booking.branch, booking.patient, prebooking=booking)
+                    if err is not None:
+                        return err
+                    if notice:
+                        payload['change_due_notice'] = notice          # ON-SCREEN only (R15)
+            return Response(payload, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
@@ -1047,13 +1093,20 @@ class ConsultationPreBookingPayView(APIView):
             return Response({"detail": "This booking is already paid."}, status=status.HTTP_400_BAD_REQUEST)
 
         payment_method = request.data.get('payment_method')
-        if payment_method not in ('CASH', 'UPI'):
+        if payment_method not in ('CASH', 'CARD', 'UPI'):
             return Response(
-                {"payment_method": "payment_method must be CASH or UPI."},
+                {"payment_method": "payment_method must be CASH, CARD or UPI."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         registration_fee = booking.compute_registration_fee()
+
+        # Stage 6C: optional `amount_received` / `use_pending_change` (absent = the old behaviour exactly).
+        booking.registration_fee = registration_fee
+        change_plan, err = _change_plan(request, booking.total_amount, payment_method, booking.patient)
+        if err is not None:
+            return err
+        change_info = None
 
         from django.db import transaction as db_transaction
         with db_transaction.atomic():
@@ -1062,6 +1115,9 @@ class ConsultationPreBookingPayView(APIView):
             booking.payment_status = 'PAID'
             booking.paid_at = timezone.now()
             booking.save(update_fields=['registration_fee', 'payment_method', 'payment_status', 'paid_at', 'updated_at'])
+            change_info, err = _change_apply(request, change_plan, booking.branch, booking.patient, prebooking=booking)
+            if err is not None:
+                return err
 
             if registration_fee and registration_fee > Decimal('0') and booking.patient_id:
                 if not booking.patient.registration_fee_paid:
@@ -1074,12 +1130,13 @@ class ConsultationPreBookingPayView(APIView):
             booking.consultation_fee, registration_fee,
         )
 
-        return Response(
-            {
-                "message": "Payment recorded.",
-                "data": ConsultationPreBookingSerializer(booking).data,
-            }
-        )
+        payload = {
+            "message": "Payment recorded.",
+            "data": ConsultationPreBookingSerializer(booking).data,
+        }
+        if change_info:
+            payload["change_due_notice"] = change_info        # ON-SCREEN only (R15)
+        return Response(payload)
 
 
 class ConsultationPreBookingConvertView(APIView):
@@ -1099,6 +1156,7 @@ class ConsultationPreBookingConvertView(APIView):
     """
     permission_classes = [IsAuthenticated, IsAdminOrReceptionist]
 
+    @_tx.atomic
     def post(self, request, pk):
         from authentication.utils import scope_queryset_to_branch
 
@@ -1167,9 +1225,9 @@ class ConsultationPreBookingConvertView(APIView):
             collect_payment = True
         else:
             payment_method = request.data.get('payment_method') or 'CASH'
-            if payment_method not in ('CASH', 'UPI'):
+            if payment_method not in ('CASH', 'CARD', 'UPI'):
                 return Response(
-                    {"payment_method": "payment_method must be CASH or UPI."},
+                    {"payment_method": "payment_method must be CASH, CARD or UPI."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             collect_payment = bool(request.data.get('collect_payment', True))
@@ -1239,6 +1297,17 @@ class ConsultationPreBookingConvertView(APIView):
             return Response(bill_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         bill = bill_serializer.save()
 
+        # Stage 6C: only when cash is collected NOW and the booking was not already paid ahead of time.
+        change_info = None
+        if collect_payment and booking.payment_status != 'PAID' and request.data.get('amount_received') not in (None, ''):
+            plan, err = _change_plan(request, bill.total_amount, payment_method, patient)
+            if err is not None:
+                _tx.set_rollback(True)
+                return err
+            change_info, err = _change_apply(request, plan, bill.branch, patient, consultation_bill=bill)
+            if err is not None:
+                return err
+
         # Only actually settle the bill when payment is being collected right
         # now (either it was already PAID ahead of time, or collect_payment
         # was explicitly requested for this call). Otherwise leave the bill
@@ -1274,14 +1343,14 @@ class ConsultationPreBookingConvertView(APIView):
             booking.prebooking_id, bill.bill_number, request.user.username,
         )
 
-        return Response(
-            {
-                "message": f"Prebooking converted to bill {bill.bill_number}.",
-                "bill": ConsultationBillSerializer(bill).data,
-                "data": ConsultationPreBookingSerializer(booking).data,
-            },
-            status=status.HTTP_200_OK,
-        )
+        payload = {
+            "message": f"Prebooking converted to bill {bill.bill_number}.",
+            "bill": ConsultationBillSerializer(bill).data,
+            "data": ConsultationPreBookingSerializer(booking).data,
+        }
+        if change_info:
+            payload["change_due_notice"] = change_info        # ON-SCREEN only (R15)
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 class ConsultationPreBookingCancelView(APIView):

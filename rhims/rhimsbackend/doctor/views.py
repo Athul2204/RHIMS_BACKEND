@@ -47,7 +47,9 @@ from authentication.permissions import (
     IsAdminOrDoctorOrReceptionist,
     _get_role as _auth_get_role,   # recognises ALL staff roles incl. receptionist
 )
-from authentication.utils import is_group_admin_user, get_user_branch, scope_queryset_to_branch
+from authentication.utils import (
+    is_group_admin_user, get_user_branch, get_user_branch_any, scope_queryset_to_branch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -800,6 +802,11 @@ class PrescriptionListView(APIView):
             if not _can_access_consultation(request.user, consultation):
                 return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
 
+            from doctor.services import prescription_locks            # Task 3
+            blocked = prescription_locks.creation_block_message(consultation)
+            if blocked:
+                return Response({'error': blocked, 'code': 'consultation_closed'}, status=status.HTTP_400_BAD_REQUEST)
+
             serializer = PrescriptionSerializer(data=request.data)
             if serializer.is_valid():
                 # ✅ FIX: `is_sent_to_pharmacy` defaults to False on the model,
@@ -902,11 +909,12 @@ class PrescriptionDetailView(APIView):
             if not _can_access_consultation(request.user, prescription.consultation):
                 return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
 
-            if prescription.pharmacy_bills.exists():
+            from doctor.services import prescription_locks            # Task 3: a cancelled bill no longer locks it
+            if prescription_locks.is_locked(prescription):
                 return Response(
                     {'error': 'This prescription has already been billed/dispensed by '
                                'pharmacy and cannot be deleted. Contact an administrator '
-                               'if it needs to be corrected.'},
+                               'if it needs to be corrected.', 'code': 'prescription_locked'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -922,6 +930,35 @@ class PrescriptionDetailView(APIView):
             logger.error(f"[PrescriptionDelete] Error: {e}")
             return Response({'error': 'Failed to delete prescription', 'detail': _safe_detail(e)},
                           status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+def _can_access_reminder(user, reminder):
+    """
+    Access rule for a single FollowUpReminder (detail GET / PATCH).
+
+    - Group admin: any branch.
+    - Branch-scoped Admin, or a Receptionist (staff OR "Common" receptionist):
+      only reminders whose patient belongs to their own branch.
+    - Doctor: only reminders on a consultation they own.
+    - Anyone else: denied.
+
+    Receptionists are checked here directly instead of through
+    _admin_branch_ok(): that helper is an *Admin-only* bypass and returns
+    False for every non-Admin, so receptionists — the role that works these
+    reminders day to day — used to get 403 {"error": "Access denied"} on every
+    PATCH. The branch is resolved with get_user_branch_any() (not
+    get_user_branch()) so a CommonReceptionistProfile, which has no
+    staff_profile, resolves to its branch too. This is the same resolver the
+    list/summary views already use via scope_queryset_to_branch(), so "can see
+    it in the list" and "can update it" now agree.
+    """
+    if is_group_admin_user(user):
+        return True
+    role = _auth_get_role(user)
+    if _is_admin(user) or role == 'receptionist':
+        branch = get_user_branch_any(user)
+        return branch is not None and reminder.patient.branch_id == branch.pk
+    return _can_access_consultation(user, reminder.consultation)
 
 
 class FollowUpReminderListView(APIView):
@@ -1040,15 +1077,8 @@ class FollowUpReminderDetailView(APIView):
             # Check access — admin/receptionist may view any reminder
             # within their own branch (group admins across every branch),
             # doctors are restricted to reminders on their own consultations.
-            role = _auth_get_role(request.user)
-            if is_group_admin_user(request.user):
-                pass
-            elif _is_admin(request.user) or role == 'receptionist':
-                if not _admin_branch_ok(request.user, reminder.patient.branch_id):
-                    return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-            else:
-                if not _can_access_consultation(request.user, reminder.consultation):
-                    return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+            if not _can_access_reminder(request.user, reminder):
+                return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
 
             serializer = FollowUpReminderSerializer(reminder)
             logger.info(f"[ReminderDetail] User {request.user.id} accessed reminder {reminder_id}")
@@ -1069,15 +1099,8 @@ class FollowUpReminderDetailView(APIView):
             # Receptionists and admins may update any reminder within
             # their own branch (group admins across every branch);
             # doctors may only update reminders for their own consultations.
-            role = _auth_get_role(request.user)
-            if is_group_admin_user(request.user):
-                pass
-            elif _is_admin(request.user) or role == 'receptionist':
-                if not _admin_branch_ok(request.user, reminder.patient.branch_id):
-                    return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-            else:
-                if not _can_access_consultation(request.user, reminder.consultation):
-                    return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+            if not _can_access_reminder(request.user, reminder):
+                return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
 
             serializer = FollowUpReminderSerializer(reminder, data=request.data, partial=True)
             if serializer.is_valid():
@@ -1204,6 +1227,11 @@ def prescription_item_override_route(request, prescription_id, item_id):
         if not _can_access_consultation(request.user, item.prescription.consultation):
             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
         
+        from doctor.services import prescription_locks            # Task 3
+        locked = prescription_locks.lock_message(item.prescription)
+        if locked:
+            return Response({'error': locked, 'code': 'prescription_locked'}, status=status.HTTP_409_CONFLICT)
+
         new_route = request.data.get('route')
         if not new_route:
             return Response({'error': 'Route is required'}, status=status.HTTP_400_BAD_REQUEST)
@@ -1241,6 +1269,11 @@ def prescription_item_override_quantity(request, prescription_id, item_id):
         if not _can_access_consultation(request.user, item.prescription.consultation):
             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
         
+        from doctor.services import prescription_locks            # Task 3
+        locked = prescription_locks.lock_message(item.prescription)
+        if locked:
+            return Response({'error': locked, 'code': 'prescription_locked'}, status=status.HTTP_409_CONFLICT)
+
         quantity = request.data.get('quantity')
         if quantity is None:
             return Response({'error': 'Quantity is required'}, status=status.HTTP_400_BAD_REQUEST)
@@ -1369,6 +1402,11 @@ def prescription_item_create(request, prescription_id):
         if not _can_access_consultation(request.user, prescription.consultation):
             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
 
+        from doctor.services import prescription_locks            # Task 3
+        locked = prescription_locks.lock_message(prescription)
+        if locked:
+            return Response({'error': locked, 'code': 'prescription_locked'}, status=status.HTTP_409_CONFLICT)
+
         data = request.data.copy()
         data['prescription'] = prescription_id
 
@@ -1376,8 +1414,22 @@ def prescription_item_create(request, prescription_id):
         if 'medicine_id' in data and 'medicine' not in data:
             data['medicine'] = data['medicine_id']
 
+        # Stage 2B (D57, additive): not a serializer field — read it off before validation.
+        override_raw = data.pop('allergy_override_reason', '') if hasattr(data, 'pop') else ''
+        if isinstance(override_raw, (list, tuple)):
+            override_raw = override_raw[0] if override_raw else ''
+        allergy_override_reason = str(override_raw or '').strip()
+
         serializer = PrescriptionItemSerializer(data=data)
         if serializer.is_valid():
+            # D57: a medicine that matches an ACTIVE allergy of this patient needs a reason to be prescribed.
+            from clinical import allergy as allergy_rules
+            allergy_matches = allergy_rules.check(serializer.validated_data.get('medicine'), prescription.consultation.patient)
+            if allergy_matches and not allergy_override_reason:
+                return Response({
+                    'error': 'This medicine matches an allergy recorded for this patient. Give a reason to prescribe it anyway.',
+                    'code': 'allergy_override_required', 'allergy_warnings': allergy_matches,
+                }, status=status.HTTP_409_CONFLICT)
             try:
                 serializer.save()
             except DjangoValidationError as ve:
@@ -1389,7 +1441,26 @@ def prescription_item_create(request, prescription_id):
                 return Response({'error': 'Validation failed', 'detail': detail},
                               status=status.HTTP_400_BAD_REQUEST)
             logger.info(f"[PrescriptionItemCreate] User {request.user.id} added item to prescription {prescription_id}")
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
+            payload = dict(serializer.data)
+            if allergy_matches:
+                from django.utils import timezone as _tz
+                from administration.audit import log_audit
+                from clinical.models import SafetyEventKind
+                from clinical.safety import record_event
+                PrescriptionItem.objects.filter(pk=serializer.instance.pk).update(
+                    allergy_override_reason=allergy_override_reason, allergy_override_by=request.user,
+                    allergy_override_at=_tz.now())
+                names = ', '.join(m['substance'] for m in allergy_matches)
+                branch = prescription.consultation.patient.branch
+                record_event(branch, SafetyEventKind.ALLERGY_OVERRIDE,
+                             f"Prescribed {serializer.instance.medicine.name} despite allergy ({names}). Reason: {allergy_override_reason}",
+                             'warning', prescription.consultation, None, None, request.user)
+                log_audit(request.user, 'Doctor', 'UPDATE', serializer.instance,
+                          label=f"Prescription item #{serializer.instance.pk} ALLERGY OVERRIDE",
+                          extra=f"allergies [{names}]; reason: {allergy_override_reason}", branch=branch)
+                payload['allergy_override_reason'] = allergy_override_reason
+            payload['allergy_warnings'] = allergy_matches
+            return Response(payload, status=status.HTTP_201_CREATED)
 
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1414,6 +1485,11 @@ def prescription_item_delete(request, prescription_id, item_id):
 
         if not _can_access_consultation(request.user, item.prescription.consultation):
             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+
+        from doctor.services import prescription_locks            # Task 3
+        locked = prescription_locks.lock_message(item.prescription)
+        if locked:
+            return Response({'error': locked, 'code': 'prescription_locked'}, status=status.HTTP_409_CONFLICT)
 
         item.delete()
         logger.info(f"[PrescriptionItemDelete] User {request.user.id} deleted item {item_id} from prescription {prescription_id}")

@@ -5,12 +5,14 @@ from datetime import date, timedelta
 
 from reception.models import Patient, ConsultationBill
 from reception.serializers import ConsultationBillSerializer
-from administration.models import StaffProfile
+from administration.models import Branch, StaffProfile
 from doctor.models import DoctorProfile
 
 
 class ConsultationBillSerializerTestCase(TestCase):
     def setUp(self):
+        # Every staff account and patient belongs to a branch (administration.StaffProfile validates this)
+        self.branch = Branch.objects.create(name="Test Branch", code="TST")
         # Create user and staff profile for the doctor
         self.doc_user = User.objects.create_user(
             username="testdoctor",
@@ -20,6 +22,7 @@ class ConsultationBillSerializerTestCase(TestCase):
         )
         self.doc_staff = StaffProfile.objects.create(
             user=self.doc_user,
+            branch=self.branch,
             role="Doctor",
             date_of_birth=date(1990, 1, 1), # Over 25 years old
             phone="+919876543210"
@@ -32,6 +35,7 @@ class ConsultationBillSerializerTestCase(TestCase):
 
         # Create patient
         self.patient = Patient.objects.create(
+            branch=self.branch,
             first_name="Jane",
             last_name="Doe",
             phone="9876543210",

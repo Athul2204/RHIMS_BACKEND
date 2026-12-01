@@ -44,6 +44,24 @@ class MedicineTypeChoices(models.TextChoices):
     OTHER       = 'OTHER',       'Other'
 
 
+class BillingModeChoices(models.TextChoices):
+    PER_UNIT = 'PER_UNIT', 'Per unit (each dose is deducted and billed)'
+    WHOLE_CONTAINER = 'WHOLE_CONTAINER', 'Whole container (one bottle/tube per patient)'
+
+
+# D52 — default billing mode by medicine type. Tablets/capsules are stocked per tablet and sold one at a time;
+# injections, powders, suppositories and "other" are one full piece per dose; liquids/creams/etc. are one full container per patient.
+_WHOLE_CONTAINER_TYPES = {
+    MedicineTypeChoices.SYRUP, MedicineTypeChoices.SUSPENSION, MedicineTypeChoices.CREAM, MedicineTypeChoices.OINTMENT,
+    MedicineTypeChoices.GEL, MedicineTypeChoices.LOTION, MedicineTypeChoices.DROPS, MedicineTypeChoices.NASAL_SPRAY,
+    MedicineTypeChoices.INHALER,
+}
+
+
+def default_billing_mode(medicine_type):
+    return BillingModeChoices.WHOLE_CONTAINER if medicine_type in _WHOLE_CONTAINER_TYPES else BillingModeChoices.PER_UNIT
+
+
 # ─────────────────────────────────────────────────────────
 # Medicine
 # ─────────────────────────────────────────────────────────
@@ -90,6 +108,13 @@ class Medicine(models.Model):
     description = models.TextField(blank=True, null=True)
     is_active   = models.BooleanField(default=True)
 
+    # Stage 2B (D58): controlled / high-risk drug. Set by the pharmacist (audited).
+    # Giving one at the bedside needs a second nurse's co-sign and writes a register entry.
+    is_controlled = models.BooleanField(default=False)
+
+    # Stage 3 (D52): how a bedside dose is deducted and billed. Blank = derive from medicine_type on save.
+    billing_mode = models.CharField(max_length=16, choices=BillingModeChoices.choices, blank=True, default='')
+
     created_at = models.DateTimeField(default=timezone.now, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -100,6 +125,11 @@ class Medicine(models.Model):
     def save(self, *args, **kwargs):
         if not self.default_route:
             self.default_route = RouteChoices.ORAL
+        if not self.billing_mode:
+            self.billing_mode = default_billing_mode(self.medicine_type)
+            uf = kwargs.get('update_fields')
+            if uf is not None and 'billing_mode' not in uf:
+                kwargs['update_fields'] = list(uf) + ['billing_mode']
         super().save(*args, **kwargs)
 
     def __str__(self):
@@ -448,6 +478,21 @@ class PharmacyBill(models.Model):
         ('GENERAL',   'General Items Only'),
         ('PROCEDURE', 'Procedure Only'),
         ('MIXED',     'Mixed (2 or more of: medicine / general / procedure)'),
+        # Stage 4: bills that hold ONLY nurse-recorded bedside lines
+        ('BEDSIDE',   'Bedside medicines only'),
+        ('SUPPLY',    'Surgicals / supplies only'),
+        # Stage 6A: discharge bill holding only doctor-visit / nursing / lab service lines
+        ('SERVICE',   'Stay services only'),
+    ]
+    # Stage 4 (D50): nurse-recorded charges live on a TREATMENT bill and NEVER on a prescribed-medicines (STANDARD) bill.
+    BILL_KIND_CHOICES = [
+        ('STANDARD',  'Standard (prescription / counter bill)'),
+        ('TREATMENT', 'Treatment bill (nurse-recorded charges)'),
+        # Stage 6A (D50): TREATMENT stays valid for bills created before this stage and behaves like OP_TREATMENT.
+        ('OP_TREATMENT', 'OP treatment bill'),
+        ('INTERIM',      'Daily interim bill (stay)'),
+        ('FINAL',        'Discharge bill (stay)'),
+        ('TOPUP',        'Top-up bill (usage after a settled bill)'),
     ]
 
     bill_id     = models.AutoField(primary_key=True)
@@ -587,6 +632,27 @@ class PharmacyBill(models.Model):
         related_name='pharmacy_bills_sent_to_reception',
         help_text='Pharmacist who sent this bill to reception.',
     )
+
+    # ── Stage 4 (D50): treatment bills ─────────────────────────────
+    bill_kind = models.CharField(max_length=12, choices=BILL_KIND_CHOICES, default='STANDARD', db_index=True)
+    stay = models.ForeignKey('doctor.Stay', on_delete=models.SET_NULL, null=True, blank=True, related_name='treatment_bills')
+    consultation = models.ForeignKey('doctor.Consultation', on_delete=models.SET_NULL, null=True, blank=True, related_name='treatment_bills')
+    topup_of = models.ForeignKey('self', on_delete=models.SET_NULL, null=True, blank=True, related_name='topups',
+                                 help_text='Set when this treatment bill was opened because the previous one was already settled/locked.')
+
+    # ── Stage 6A: daily interim / discharge bills ───────────────────
+    period_start = models.DateField(null=True, blank=True, help_text='First (hospital-time) day this bill covers.')
+    period_end = models.DateField(null=True, blank=True, help_text='Last (hospital-time) day this bill covers.')
+    # MySQL ignores conditional unique constraints: "<consultation_id>:<date>" is set ONLY on INTERIM bills, so the
+    # midnight job can never create two bills for the same stay day. NULL on every other bill (many NULLs allowed).
+    interim_key = models.CharField(max_length=40, null=True, blank=True, unique=True, editable=False)
+    issued_at = models.DateTimeField(null=True, blank=True)
+    issued_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='stay_bills_issued')
+    revised_after_issue = models.BooleanField(default=False, help_text='A line was voided after the bill was issued (printed as "Revised").')
+
+    # ── Stage 6B: payment ledger. NULL on every legacy bill (their single payment is payment_status/payment_method). ──
+    payment_state = models.CharField(max_length=8, null=True, blank=True, choices=[('UNPAID', 'Unpaid'), ('PARTIAL', 'Partly paid'), ('PAID', 'Paid')],
+                                     db_index=True, help_text='Set only once the bill has ledger payments (Stage 6B).')
 
     created_at = models.DateTimeField(default=timezone.now, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
@@ -776,6 +842,9 @@ class PharmacyBill(models.Model):
                     raise ValidationError(
                         f"Batch {batch.batch_number} is {batch.status}, cannot use for dispensing"
                     )
+                from pharmacist.expiry import expired_message, is_expired
+                if is_expired(batch.expiry_date):
+                    raise ValidationError(expired_message(batch.batch_number, batch.medicine.name, batch.expiry_date))
                 
                 # Check stock availability (physical - allocated)
                 available = batch.get_available_quantity()
@@ -833,23 +902,47 @@ class PharmacyBill(models.Model):
         Deduct stock for every pending medicine item and mark them dispensed.
         Called ONLY from MarkBillPaidView after bill_status has been set to 'PAID'.
         """
-        pending_items = self.medicine_items.filter(is_dispensed=False).select_related('batch__medicine')
+        # STAGE 9 / D27(b) — lock ALL the batch rows this bill needs in ONE query, in the same order as
+        # pharmacist/deduction.py (expiry ascending, nulls last, then pk), BEFORE reading any quantity.
+        # Several lines (and several payments) may share one batch: needs are summed per batch, availability
+        # is re-checked under the lock, and the UPDATE is guarded (quantity >= need) with its row count verified.
+        pending_items = list(self.medicine_items.filter(is_dispensed=False).select_related('batch__medicine').order_by('pk'))
+        med_need = {}
+        for it in pending_items:
+            med_need[it.batch_id] = med_need.get(it.batch_id, 0) + it.quantity
+        locked_med = {}
+        if med_need:
+            locked_med = {b.pk: b.quantity for b in MedicineBatch.objects.select_for_update()
+                          .filter(pk__in=list(med_need))
+                          .order_by(models.F('expiry_date').asc(nulls_last=True), 'pk')}
+        # EXPIRED stock can never be sold: a line added while the batch was valid is refused if it has expired by payment.
+        from pharmacist.expiry import expired_message, is_expired
+        for it in pending_items:
+            if is_expired(it.batch.expiry_date):
+                raise ValidationError(expired_message(it.batch.batch_number, it.batch.medicine.name, it.batch.expiry_date)
+                                      + " Payment rolled back.")
+        for bid, need in med_need.items():
+            if locked_med.get(bid) is None or locked_med[bid] < need:
+                b0 = next(i.batch for i in pending_items if i.batch_id == bid)
+                raise ValidationError(
+                    f"Insufficient stock for '{b0.medicine.name}' "
+                    f"(batch {b0.batch_number}). "
+                    f"Available: {locked_med.get(bid) or 0}, required: {need}. "
+                    "Payment rolled back — please review the bill items."
+                )
 
         for item in pending_items:
             batch = item.batch
 
-            current_qty = MedicineBatch.objects.filter(pk=batch.pk).values_list('quantity', flat=True).first()
-            if current_qty is None or current_qty < item.quantity:
+            if MedicineBatch.objects.filter(pk=batch.pk, quantity__gte=item.quantity).update(
+                    quantity=models.F('quantity') - item.quantity) != 1:
                 raise ValidationError(
                     f"Insufficient stock for '{batch.medicine.name}' "
                     f"(batch {batch.batch_number}). "
-                    f"Available: {current_qty or 0}, required: {item.quantity}. "
+                    f"Available: {MedicineBatch.objects.filter(pk=batch.pk).values_list('quantity', flat=True).first() or 0}, "
+                    f"required: {item.quantity}. "
                     "Payment rolled back — please review the bill items."
                 )
-
-            MedicineBatch.objects.filter(pk=batch.pk).update(
-                quantity=models.F('quantity') - item.quantity
-            )
             batch.refresh_from_db()
 
             if batch.quantity == 0 and batch.status == 'ACTIVE':
@@ -869,23 +962,41 @@ class PharmacyBill(models.Model):
         # General/FMCG items — no allocation step exists for these (stock is
         # only checked, not reserved, when added to the bill), so deduction
         # happens the same moment as medicines: when the bill is marked PAID.
-        pending_general_items = self.general_items.filter(is_dispensed=False).select_related('batch__general_item')
+        pending_general_items = list(self.general_items.filter(is_dispensed=False).select_related('batch__general_item').order_by('pk'))
+        gen_need = {}
+        for gi in pending_general_items:
+            gen_need[gi.batch_id] = gen_need.get(gi.batch_id, 0) + gi.quantity
+        locked_gen = {}
+        if gen_need:
+            locked_gen = {b.pk: b.quantity for b in GeneralItemBatch.objects.select_for_update()
+                          .filter(pk__in=list(gen_need))
+                          .order_by(models.F('expiry_date').asc(nulls_last=True), 'pk')}
+        for gi in pending_general_items:
+            if is_expired(gi.batch.expiry_date):
+                raise ValidationError(expired_message(gi.batch.batch_number, gi.batch.general_item.name, gi.batch.expiry_date)
+                                      + " Payment rolled back.")
+        for bid, need in gen_need.items():
+            if locked_gen.get(bid) is None or locked_gen[bid] < need:
+                b0 = next(i.batch for i in pending_general_items if i.batch_id == bid)
+                raise ValidationError(
+                    f"Insufficient stock for '{b0.general_item.name}' "
+                    f"(batch {b0.batch_number}). "
+                    f"Available: {locked_gen.get(bid) or 0}, required: {need}. "
+                    "Payment rolled back — please review the bill items."
+                )
 
         for gi in pending_general_items:
             batch = gi.batch
 
-            current_qty = GeneralItemBatch.objects.filter(pk=batch.pk).values_list('quantity', flat=True).first()
-            if current_qty is None or current_qty < gi.quantity:
+            if GeneralItemBatch.objects.filter(pk=batch.pk, quantity__gte=gi.quantity).update(
+                    quantity=models.F('quantity') - gi.quantity) != 1:
                 raise ValidationError(
                     f"Insufficient stock for '{batch.general_item.name}' "
                     f"(batch {batch.batch_number}). "
-                    f"Available: {current_qty or 0}, required: {gi.quantity}. "
+                    f"Available: {GeneralItemBatch.objects.filter(pk=batch.pk).values_list('quantity', flat=True).first() or 0}, "
+                    f"required: {gi.quantity}. "
                     "Payment rolled back — please review the bill items."
                 )
-
-            GeneralItemBatch.objects.filter(pk=batch.pk).update(
-                quantity=models.F('quantity') - gi.quantity
-            )
             batch.refresh_from_db()
 
             if batch.quantity == 0 and batch.status == 'ACTIVE':
@@ -927,6 +1038,8 @@ class PharmacyBill(models.Model):
     class Meta:
         ordering = ['-bill_id']
         unique_together = [('branch', 'bill_number')]
+        # Stage 9: manager reports filter a branch's bills by a created_at range (was a full table scan).
+        indexes = [models.Index(fields=['branch', 'created_at'], name='bill_branch_created_idx')]
 
 
 # ─────────────────────────────────────────────────────────
@@ -1005,6 +1118,7 @@ class PharmacyBillMedicineItem(models.Model):
     gst_percentage = models.DecimalField(max_digits=5,   decimal_places=2, default=0)
     item_total     = models.DecimalField(max_digits=12,  decimal_places=2, default=0)
     is_dispensed   = models.BooleanField(default=False)
+    cancelled      = models.BooleanField(default=False, help_text='Stage 6B: cancelled through the refund flow (excluded from totals).')
 
     created_at = models.DateTimeField(default=timezone.now, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
@@ -1043,6 +1157,23 @@ class PharmacyBillProcedureItem(models.Model):
     unit_charge = models.DecimalField(max_digits=10, decimal_places=2)
     item_total  = models.DecimalField(max_digits=12, decimal_places=2, default=0)
 
+    # Stage 4 (D46): GST % snapshot taken when the line is created. Default 0 => every existing line/bill is unchanged.
+    gst_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    # Stage 4: nurse-recorded procedures (NULL on every legacy line).
+    task_completion = models.OneToOneField('clinical.TaskCompletion', on_delete=models.PROTECT, null=True, blank=True,
+                                           related_name='procedure_line')
+    source = models.CharField(max_length=20, blank=True, default='')       # '', 'NURSE_ORDERED', 'NURSE_ADDED'
+    given_at = models.DateTimeField(null=True, blank=True)
+    # R9: corrections are voids, never deletes.
+    voided = models.BooleanField(default=False, db_index=True)
+    void_reason = models.CharField(max_length=300, blank=True, default='')
+    void_action = models.CharField(max_length=20, blank=True, default='')
+    voided_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='procedure_lines_voided')
+    voided_at = models.DateTimeField(null=True, blank=True)
+    # Stage 6A (D11): the nurse set a time on a day whose bill was already issued -> line sits on the next bill, tagged.
+    is_late_entry = models.BooleanField(default=False)
+    late_for_date = models.DateField(null=True, blank=True)
+
     @property
     def display_name(self):
         return self.procedure.name if self.procedure_id else (self.manual_description or "Procedure")
@@ -1070,12 +1201,20 @@ class PharmacyBillProcedureItem(models.Model):
 # Helper: recalculate bill totals
 # ─────────────────────────────────────────────────────────
 def _recalculate_bill_totals(bill):
-    """Recompute subtotal, gst_amount, total_amount, and bill_type for a PharmacyBill."""
+    """Recompute subtotal, gst_amount, total_amount, and bill_type for a PharmacyBill.
+
+    Stage 4: also counts the nurse-recorded lines (administered medicines, supplies) and the GST snapshot on
+    procedure lines. VOIDED lines (R9) are excluded. Every legacy line has voided=False and gst_percentage=0 on
+    procedures, so legacy bills compute exactly as before (golden-bill tests).
+    """
     from django.db.models import Sum
 
-    med_items  = PharmacyBillMedicineItem.objects.filter(bill=bill)
-    proc_items = PharmacyBillProcedureItem.objects.filter(bill=bill)
-    gen_items  = PharmacyBillGeneralItem.objects.filter(bill=bill)
+    med_items  = PharmacyBillMedicineItem.objects.filter(bill=bill, cancelled=False)
+    proc_items = PharmacyBillProcedureItem.objects.filter(bill=bill, voided=False)
+    gen_items  = PharmacyBillGeneralItem.objects.filter(bill=bill, cancelled=False)
+    adm_items  = PharmacyBillAdministeredItem.objects.filter(bill=bill, voided=False)
+    sup_items  = PharmacyBillSupplyItem.objects.filter(bill=bill, voided=False)
+    svc_items  = StayBillServiceLine.objects.filter(bill=bill)         # Stage 6A: empty on every legacy bill
 
     def _gst_sum(qs):
         return qs.aggregate(
@@ -1087,10 +1226,14 @@ def _recalculate_bill_totals(bill):
 
     med_subtotal  = med_items.aggregate(s=Sum('item_total'))['s'] or 0
     gen_subtotal  = gen_items.aggregate(s=Sum('item_total'))['s'] or 0
-    gst           = _gst_sum(med_items) + _gst_sum(gen_items)
+    adm_subtotal  = adm_items.aggregate(s=Sum('item_total'))['s'] or 0
+    sup_subtotal  = sup_items.aggregate(s=Sum('item_total'))['s'] or 0
+    svc_subtotal  = svc_items.aggregate(s=Sum('item_total'))['s'] or 0
+    gst           = (_gst_sum(med_items) + _gst_sum(gen_items) + _gst_sum(proc_items)
+                     + _gst_sum(adm_items) + _gst_sum(sup_items) + _gst_sum(svc_items))
     proc_subtotal = proc_items.aggregate(s=Sum('item_total'))['s'] or 0
 
-    subtotal = med_subtotal + gen_subtotal + proc_subtotal
+    subtotal = med_subtotal + gen_subtotal + proc_subtotal + adm_subtotal + sup_subtotal + svc_subtotal
 
     # Items on the bill can change after a discount was applied, so the
     # discount is re-clamped against the freshly computed subtotal here
@@ -1106,7 +1249,10 @@ def _recalculate_bill_totals(bill):
     has_med  = med_items.exists()
     has_gen  = gen_items.exists()
     has_proc = proc_items.exists()
-    category_count = sum([has_med, has_gen, has_proc])
+    has_adm  = adm_items.exists()
+    has_sup  = sup_items.exists()
+    has_svc  = svc_items.exists()
+    category_count = sum([has_med, has_gen, has_proc, has_adm, has_sup, has_svc])
 
     if category_count >= 2:
         bill_type = 'MIXED'
@@ -1114,6 +1260,12 @@ def _recalculate_bill_totals(bill):
         bill_type = 'PROCEDURE'
     elif has_gen:
         bill_type = 'GENERAL'
+    elif has_adm:
+        bill_type = 'BEDSIDE'
+    elif has_sup:
+        bill_type = 'SUPPLY'
+    elif has_svc:
+        bill_type = 'SERVICE'
     else:
         bill_type = 'MEDICINE'
 
@@ -1387,6 +1539,10 @@ class SupplyItem(models.Model):
     low_stock_threshold = models.PositiveIntegerField(default=10)
     is_active = models.BooleanField(default=True)
 
+    # Stage 3 (D8, D22): housekeeping / PPE-type items are marked non-billable by the pharmacist or admin.
+    # A non-billable item can be used without a price and never produces a bill line.
+    is_billable = models.BooleanField(default=True)
+
     created_at = models.DateTimeField(default=timezone.now, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -1403,6 +1559,14 @@ class SupplyItem(models.Model):
         """Current value of remaining stock across all ACTIVE batches (qty * unit_cost)."""
         agg = self.batches.filter(status='ACTIVE').aggregate(
             value=Sum(F('quantity') * F('unit_cost'), output_field=DecimalField())
+        )
+        return agg['value'] or 0
+
+    @property
+    def total_stock_mrp_value(self):
+        """Stage 3: remaining stock at SELLING price (qty * MRP) across priced ACTIVE batches. Separate from the cost value."""
+        agg = self.batches.filter(status='ACTIVE', mrp__isnull=False).aggregate(
+            value=Sum(F('quantity') * F('mrp'), output_field=DecimalField())
         )
         return agg['value'] or 0
 
@@ -1445,8 +1609,15 @@ class SupplyBatch(models.Model):
     original_quantity = models.PositiveIntegerField(help_text='Quantity at time of receipt, never changes')
     status = models.CharField(max_length=17, choices=BATCH_STATUS_CHOICES, default='ACTIVE')
 
-    unit_cost  = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    # unit_cost is the COST price (MOP) — what the hospital pays the supplier. Supplier returns use it. Never shown to nurses.
+    unit_cost  = models.DecimalField(max_digits=10, decimal_places=2, default=0, help_text='COST price (MOP) per unit — what the hospital paid.')
     total_cost = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+
+    # Stage 3 (D8, D22): SELLING price. Existing batches are backfilled price_pending=True and are blocked from
+    # nurse use and billing until priced. A bill line stores a SNAPSHOT of these, so repricing never alters a bill.
+    mrp = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True, help_text='MRP — selling price per unit.')
+    gst_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    price_pending = models.BooleanField(default=False, db_index=True, help_text='True until MRP (and a valid cost) are set.')
 
     supplier_name    = models.CharField(max_length=200, blank=True, null=True)
     supplier_contact = models.CharField(max_length=100, blank=True, null=True)
@@ -1512,8 +1683,36 @@ class SupplyBatch(models.Model):
         except (InvalidOperation, TypeError, ValueError):
             raise ValidationError("unit_cost must be a valid decimal number.")
 
+        # Stage 3: MRP sanity (mirrors GeneralItemBatch). Legacy batches have no MRP, so they are never affected.
+        if self.mrp is not None:
+            try:
+                mrp = Decimal(str(self.mrp))
+            except (InvalidOperation, TypeError, ValueError):
+                raise ValidationError("mrp must be a valid decimal number.")
+            if mrp <= 0:
+                raise ValidationError("MRP must be greater than zero.")
+            if cost > mrp:
+                raise ValidationError(f"Cost price (₹{cost}) cannot be greater than MRP (₹{mrp}).")
+        try:
+            gst = Decimal(str(self.gst_percentage if self.gst_percentage is not None else 0))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValidationError("gst_percentage must be a valid decimal number.")
+        if not (Decimal('0') <= gst <= Decimal('100')):
+            raise ValidationError("GST percentage must be between 0 and 100.")
+
         self.total_cost = qty * cost
         super().save(*args, **kwargs)
+
+    @property
+    def is_priced(self):
+        """Both prices present and consistent: cost > 0, MRP > 0, cost <= MRP."""
+        from decimal import Decimal, InvalidOperation
+        try:
+            mrp = Decimal(str(self.mrp)) if self.mrp not in (None, '') else Decimal('0')
+            cost = Decimal(str(self.unit_cost)) if self.unit_cost not in (None, '') else Decimal('0')
+        except (InvalidOperation, TypeError, ValueError):
+            return False
+        return mrp > 0 and cost > 0 and cost <= mrp
 
     @property
     def remaining_percentage(self):
@@ -1561,6 +1760,25 @@ class SupplyUsageLog(models.Model):
     )
 
     used_at = models.DateTimeField(auto_now_add=True)
+
+    # ── Stage 4 (additive, all nullable / defaulted): patient-wise bedside usage ──
+    patient = models.ForeignKey('reception.Patient', on_delete=models.SET_NULL, null=True, blank=True, related_name='supply_usage_logs')
+    stay = models.ForeignKey('doctor.Stay', on_delete=models.SET_NULL, null=True, blank=True, related_name='supply_usage_logs')
+    consultation = models.ForeignKey('doctor.Consultation', on_delete=models.SET_NULL, null=True, blank=True, related_name='supply_usage_logs')
+    order = models.ForeignKey('clinical.Order', on_delete=models.SET_NULL, null=True, blank=True, related_name='supply_usage_logs',
+                              help_text='Optional procedure order this item was used for.')
+    source = models.CharField(max_length=10, blank=True, default='')            # '' (legacy) | NURSE | PHARMACIST
+    effective_at = models.DateTimeField(null=True, blank=True, help_text='Nurse-set time the item was actually used (D11).')
+    mrp_snapshot = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    gst_snapshot = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    billable = models.BooleanField(default=False, help_text='True when this use produced a bill line.')
+    # Stage 5: set when the item was posted as part of a procedure kit, so a nurse undo of the procedure can find it.
+    task_completion = models.ForeignKey('clinical.TaskCompletion', on_delete=models.SET_NULL, null=True, blank=True, related_name='kit_usage_logs')
+    voided = models.BooleanField(default=False, db_index=True)
+    void_reason = models.CharField(max_length=300, blank=True, default='')
+    void_action = models.CharField(max_length=20, blank=True, default='')       # RETURN_TO_STOCK | WRITE_OFF
+    voided_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='supply_usage_voided')
+    voided_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
         return f"{self.supply_item.name} x{self.quantity_used} — {self.department or 'N/A'}"
@@ -1892,6 +2110,7 @@ class PharmacyBillGeneralItem(models.Model):
     gst_percentage = models.DecimalField(max_digits=5,  decimal_places=2, default=0)
     item_total     = models.DecimalField(max_digits=12, decimal_places=2, default=0)
     is_dispensed   = models.BooleanField(default=False)
+    cancelled      = models.BooleanField(default=False, help_text='Stage 6B: cancelled through the refund flow (excluded from totals).')
 
     created_at = models.DateTimeField(default=timezone.now, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
@@ -1996,3 +2215,536 @@ def _check_supply_alerts(supply_item):
         SupplyStockAlert.objects.filter(supply_item=supply_item, is_resolved=False).update(
             is_resolved=True, resolved_at=timezone.now(),
         )
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Stage 4 — bedside (nurse-recorded) billing lines
+# ═════════════════════════════════════════════════════════════════════════════
+# These are SEPARATE from PharmacyBillMedicineItem / PharmacyBillGeneralItem on purpose: finalize_dispense() deducts
+# every medicine/general line that is not yet dispensed when a bill is paid, and bedside medicines are ALREADY GIVEN
+# (stock was deducted when the nurse recorded the dose, D5/D34). Using separate tables makes a second deduction at
+# payment impossible.
+
+class VoidAction(models.TextChoices):
+    RETURN_TO_STOCK = 'RETURN_TO_STOCK', 'Return to stock'
+    WRITE_OFF = 'WRITE_OFF', 'Write off'
+
+
+class IdempotencyKey(models.Model):
+    """Safe retry (H11) for actions that have no natural unique column. The first request stores its response."""
+    key = models.CharField(max_length=64, unique=True)
+    scope = models.CharField(max_length=30)
+    response = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+
+
+class PatientContainer(models.Model):
+    """D52 — a bottle/tube opened for ONE patient. The first dose deducts and bills it; later doses bill nothing."""
+    STATUS_CHOICES = [('OPEN', 'Open'), ('FINISHED', 'Finished'), ('VOIDED', 'Voided')]
+
+    container_id = models.AutoField(primary_key=True)
+    consultation = models.ForeignKey('doctor.Consultation', on_delete=models.PROTECT, related_name='patient_containers')
+    stay = models.ForeignKey('doctor.Stay', on_delete=models.SET_NULL, null=True, blank=True, related_name='patient_containers')
+    medicine = models.ForeignKey(Medicine, on_delete=models.PROTECT, related_name='patient_containers')
+    batch = models.ForeignKey(MedicineBatch, on_delete=models.PROTECT, related_name='patient_containers')
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='OPEN', db_index=True)
+    # MySQL ignores conditional unique constraints: open_key is set only while OPEN, so at most ONE open container
+    # per (consultation, medicine); NULLs are unlimited.
+    open_key = models.CharField(max_length=60, null=True, blank=True, unique=True, editable=False)
+    opened_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='containers_opened')
+    opened_at = models.DateTimeField(default=timezone.now)
+    finished_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='containers_finished')
+    finished_at = models.DateTimeField(null=True, blank=True)
+    close_reason = models.CharField(max_length=20, blank=True, default='')   # NURSE | ORDER_STOPPED | DISCHARGE | VOIDED
+
+    class Meta:
+        ordering = ['-container_id']
+        indexes = [models.Index(fields=['consultation', 'status'])]
+
+    def save(self, *args, **kwargs):
+        self.open_key = f"{self.consultation_id}:{self.medicine_id}" if self.status == 'OPEN' else None
+        uf = kwargs.get('update_fields')
+        if uf is not None and 'status' in uf and 'open_key' not in uf:
+            kwargs['update_fields'] = list(uf) + ['open_key']
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"Container #{self.container_id} {self.medicine_id} [{self.status}]"
+
+
+class PharmacyBillAdministeredItem(models.Model):
+    """A medicine GIVEN at the bedside (D5). Stock was already deducted; nothing is dispensed at payment (D34)."""
+    item_id = models.AutoField(primary_key=True)
+    bill = models.ForeignKey(PharmacyBill, on_delete=models.CASCADE, related_name='administered_items')
+    medicine = models.ForeignKey(Medicine, on_delete=models.PROTECT, related_name='administered_items')
+    batch = models.ForeignKey(MedicineBatch, on_delete=models.PROTECT, related_name='administered_items')
+    # One dose can span two batches (oldest expiry first), so a completion may own one line PER batch.
+    task_completion = models.ForeignKey('clinical.TaskCompletion', on_delete=models.PROTECT, related_name='administered_lines')
+    container = models.ForeignKey(PatientContainer, on_delete=models.PROTECT, null=True, blank=True, related_name='lines')
+
+    quantity = models.PositiveIntegerField()
+    unit_mrp = models.DecimalField(max_digits=10, decimal_places=2)            # snapshot
+    gst_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=0)   # snapshot
+    item_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)      # EXCLUDES GST (R5)
+    source = models.CharField(max_length=20, default='NURSE_TASK')              # NURSE_TASK | NURSE_PRN
+    given_at = models.DateTimeField()
+    stock_log = models.ForeignKey(MedicineStockLog, on_delete=models.PROTECT, null=True, blank=True, related_name='administered_lines')
+    return_stock_log = models.ForeignKey(MedicineStockLog, on_delete=models.PROTECT, null=True, blank=True, related_name='returned_administered_lines')
+
+    voided = models.BooleanField(default=False, db_index=True)
+    void_reason = models.CharField(max_length=300, blank=True, default='')
+    void_action = models.CharField(max_length=20, choices=VoidAction.choices, blank=True, default='')
+    voided_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='administered_lines_voided')
+    voided_at = models.DateTimeField(null=True, blank=True)
+    # Stage 6A (D11): the nurse set a time on a day whose bill was already issued -> line sits on the next bill, tagged.
+    is_late_entry = models.BooleanField(default=False)
+    late_for_date = models.DateField(null=True, blank=True)
+
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+
+    class Meta:
+        ordering = ['item_id']
+        unique_together = [('task_completion', 'batch')]
+
+    def save(self, *args, **kwargs):
+        if kwargs.get('update_fields') is None:
+            self.item_total = money_total(self.unit_mrp, self.quantity)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.medicine_id} x{self.quantity} (given)"
+
+
+class PharmacyBillSupplyItem(models.Model):
+    """A supply / surgical item used on a patient (D8/D9). Billed in its own section, separate from procedures."""
+    item_id = models.AutoField(primary_key=True)
+    bill = models.ForeignKey(PharmacyBill, on_delete=models.CASCADE, related_name='supply_items')
+    supply_item = models.ForeignKey(SupplyItem, on_delete=models.PROTECT, related_name='bill_lines')
+    batch = models.ForeignKey(SupplyBatch, on_delete=models.PROTECT, related_name='bill_lines')
+    usage_log = models.OneToOneField(SupplyUsageLog, on_delete=models.PROTECT, related_name='bill_line')
+
+    quantity = models.PositiveIntegerField()
+    unit_mrp = models.DecimalField(max_digits=10, decimal_places=2)
+    gst_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    item_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    used_at = models.DateTimeField()
+
+    voided = models.BooleanField(default=False, db_index=True)
+    void_reason = models.CharField(max_length=300, blank=True, default='')
+    void_action = models.CharField(max_length=20, choices=VoidAction.choices, blank=True, default='')
+    voided_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='supply_lines_voided')
+    voided_at = models.DateTimeField(null=True, blank=True)
+    # Stage 6A (D11): the nurse set a time on a day whose bill was already issued -> line sits on the next bill, tagged.
+    is_late_entry = models.BooleanField(default=False)
+    late_for_date = models.DateField(null=True, blank=True)
+
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+
+    class Meta:
+        ordering = ['item_id']
+
+    def save(self, *args, **kwargs):
+        if kwargs.get('update_fields') is None:
+            self.item_total = money_total(self.unit_mrp, self.quantity)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.supply_item_id} x{self.quantity} (supply)"
+
+
+class PatientContainerDose(models.Model):
+    """A later dose taken from an already-open container: no stock, no bill — recorded so reconciliation can see it."""
+    container = models.ForeignKey(PatientContainer, on_delete=models.PROTECT, related_name='doses')
+    completion = models.OneToOneField('clinical.TaskCompletion', on_delete=models.PROTECT, related_name='container_dose')
+    voided = models.BooleanField(default=False)
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+
+
+def money_total(unit, qty):
+    """item_total = unit price x quantity, 2 dp half-up (R5). GST is NOT included."""
+    from decimal import Decimal, ROUND_HALF_UP
+    return (Decimal(str(unit)) * int(qty)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Stage 6A — stay account and discharge-bill service lines
+# ═════════════════════════════════════════════════════════════════════════════
+# Kinds that can carry nurse-recorded LINES, and every kind that must stay out of the prescribed-medicines screens.
+NURSE_LINE_KINDS = ('TREATMENT', 'OP_TREATMENT', 'INTERIM', 'TOPUP')
+NURSE_BILL_KINDS = NURSE_LINE_KINDS + ('FINAL',)
+STAY_ACCOUNT_KINDS = ('INTERIM', 'TOPUP', 'FINAL')
+
+
+class StayAccount(models.Model):
+    """
+    The running account of ONE consultation's Observation / IP stay (D2: it continues when Observation becomes IP, so
+    it is keyed on the consultation and `stay` always points to the latest stay of the chain).
+
+    Totals are NEVER stored: they are computed from the bills (pharmacist.stay_billing.account_summary), so they
+    cannot drift. Status only records where the account is in its life.
+    """
+    STATUS_CHOICES = [('OPEN', 'Open'), ('FINAL_ISSUED', 'Discharge bill issued'), ('CLOSED', 'Closed (discharged)')]   # CLOSED: Stage 8
+
+    account_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='stay_accounts')
+    consultation = models.OneToOneField('doctor.Consultation', on_delete=models.PROTECT, related_name='stay_account')
+    stay = models.ForeignKey('doctor.Stay', on_delete=models.PROTECT, related_name='accounts')
+    status = models.CharField(max_length=14, choices=STATUS_CHOICES, default='OPEN', db_index=True)
+    final_bill = models.ForeignKey(PharmacyBill, on_delete=models.SET_NULL, null=True, blank=True, related_name='final_of_accounts')
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-account_id']
+
+    @classmethod
+    def ensure(cls, consultation, stay):
+        """The account of this consultation (created on first use). `stay` follows an Observation -> IP conversion."""
+        acc, created = cls.objects.get_or_create(
+            consultation=consultation, defaults={'branch_id': stay.branch_id, 'stay': stay})
+        if not created and acc.stay_id != stay.pk:
+            acc.stay = stay
+            acc.save(update_fields=['stay', 'updated_at'])
+        return acc
+
+    def __str__(self):
+        return f"StayAccount #{self.account_id} (consultation {self.consultation_id}) [{self.status}]"
+
+
+class StayBillServiceLine(models.Model):
+    """
+    A doctor-visit / nursing / lab charge that lives ONLY on the discharge (FINAL) bill (D54, D56). Snapshot of the held
+    line at the moment the discharge bill was issued; the source row (DoctorVisitLog / NursingChargeLog / lab bill)
+    is then locked by `mark_billed`. item_total EXCLUDES GST (R5).
+    """
+    SECTION_CHOICES = [('VISITS', 'Doctor visits'), ('NURSING', 'Nursing charges'), ('LAB', 'Lab')]
+
+    line_id = models.AutoField(primary_key=True)
+    bill = models.ForeignKey(PharmacyBill, on_delete=models.CASCADE, related_name='service_lines')
+    section = models.CharField(max_length=8, choices=SECTION_CHOICES)
+    description = models.CharField(max_length=300)
+    quantity = models.DecimalField(max_digits=8, decimal_places=2, default=1)
+    unit_price = models.DecimalField(max_digits=10, decimal_places=2)
+    gst_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=0)
+    item_total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    line_date = models.DateField()
+    source_kind = models.CharField(max_length=12, blank=True, default='')       # VISIT / NURSING / LAB
+    source_id = models.PositiveIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+
+    class Meta:
+        ordering = ['section', 'line_date', 'line_id']
+
+    def save(self, *args, **kwargs):
+        if kwargs.get('update_fields') is None:
+            from decimal import Decimal, ROUND_HALF_UP
+            self.item_total = (Decimal(str(self.unit_price)) * Decimal(str(self.quantity))).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.section}: {self.description}"
+
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Stage 6B — payment ledger, settlements, deposits, refunds
+# ═══════════════════════════════════════════════════════════════════
+class SettlementGroup(models.Model):
+    """One cashier collection that may span the medicines bill and the treatment / discharge bill (D31)."""
+    group_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='settlement_groups')
+    consultation = models.ForeignKey('doctor.Consultation', on_delete=models.SET_NULL, null=True, blank=True, related_name='settlement_groups')
+    total = models.DecimalField(max_digits=12, decimal_places=2)
+    method = models.CharField(max_length=6)
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+
+    class Meta:
+        ordering = ['-group_id']
+
+
+class Payment(models.Model):
+    """
+    ONE money movement. Payments and refunds are never edited or deleted (R10): a mistake is a new REFUND row.
+    amount is always positive; kind says which way the money went.
+    """
+    KIND_CHOICES = [('PAYMENT', 'Payment'), ('ADVANCE_DEPOSIT', 'Advance deposit'), ('REFUND', 'Refund')]
+    METHOD_CHOICES = [('CASH', 'Cash'), ('CARD', 'Card'), ('UPI', 'UPI')]
+    POINT_CHOICES = [('RECEPTION', 'Reception'), ('PHARMACY', 'Pharmacy')]
+    PREFIX = {'PAYMENT': 'REC', 'ADVANCE_DEPOSIT': 'DEP', 'REFUND': 'RFD'}
+
+    payment_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='payments')
+    kind = models.CharField(max_length=16, choices=KIND_CHOICES, db_index=True)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    method = models.CharField(max_length=6, choices=METHOD_CHOICES)
+    upi_reference = models.CharField(max_length=100, blank=True, default='')
+    collection_point = models.CharField(max_length=10, choices=POINT_CHOICES)
+    collected_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='payments_collected')
+    collected_at = models.DateTimeField(default=timezone.now, editable=False)
+    receipt_number = models.CharField(max_length=30)
+    bill = models.ForeignKey(PharmacyBill, on_delete=models.PROTECT, null=True, blank=True, related_name='payments')
+    account = models.ForeignKey('pharmacist.StayAccount', on_delete=models.PROTECT, null=True, blank=True, related_name='payments')
+    settlement = models.ForeignKey(SettlementGroup, on_delete=models.PROTECT, null=True, blank=True, related_name='payments')
+    client_key = models.CharField(max_length=64, null=True, blank=True, unique=True, help_text='Retry key: the same key never records twice.')
+    notes = models.CharField(max_length=300, blank=True, default='')
+    source = models.CharField(max_length=24, blank=True, default='', help_text="'' = money taken at a counter; 'CHANGE_DUE_ADJUSTMENT' = earlier excess cash "
+                              "used here (Stage 6C): counts toward the bill but no cash moves.")
+    credit_account = models.ForeignKey('pharmacist.CreditAccount', on_delete=models.PROTECT, null=True, blank=True, related_name='payments',
+                                       help_text='Stage 6D: set when this payment settles an approved credit.')
+
+    class Meta:
+        ordering = ['payment_id']
+        unique_together = [('branch', 'receipt_number')]
+        # Stage 9: collections / exception reports filter by branch and a day's range of collected_at (was a full table scan).
+        indexes = [models.Index(fields=['branch', 'collected_at'], name='pay_branch_collected_idx')]
+        constraints = [models.CheckConstraint(condition=models.Q(amount__gt=0), name='payment_amount_positive')]
+
+    def clean(self):
+        if self.bill_id is None and self.account_id is None:
+            raise ValidationError('A payment belongs to a bill or a stay account.')
+        if self.method == 'UPI' and not (self.upi_reference or '').strip():
+            raise ValidationError({'upi_reference': 'UPI reference is required.'})
+
+
+class ReceiptCounter(models.Model):
+    """
+    Stage 10: the last receipt number handed out for one branch and one kind (PAYMENT / ADVANCE_DEPOSIT / REFUND).
+    The row is locked (SELECT ... FOR UPDATE) inside the payment's own transaction, so two simultaneous payments at a branch can
+    never be given the same number. The number belongs to the branch and kind, NOT to the prefix: changing a branch's code changes
+    the text in front ('NEWCODE-REC-') but the count carries on. It never restarts. There is deliberately no endpoint, screen, admin
+    page or management command that resets it: a reset is a manual, deliberate change made in code / the database by an administrator
+    (procedure in docs/OPERATIONS.md). Receipts themselves are unchanged; this only says what comes next.
+    """
+    counter_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='receipt_counters')
+    kind = models.CharField(max_length=16)
+    last_number = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['branch', 'kind'], name='receipt_counter_branch_kind_uniq')]
+
+    def __str__(self):
+        return f"{self.branch_id}/{self.kind}: {self.last_number:04d}"
+
+
+class DepositApplication(models.Model):
+    """Part of an advance deposit used to pay a pharmacy bill (no cash moves)."""
+    application_id = models.AutoField(primary_key=True)
+    deposit = models.ForeignKey(Payment, on_delete=models.PROTECT, related_name='applications')
+    bill = models.ForeignKey(PharmacyBill, on_delete=models.PROTECT, related_name='deposit_applications')
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    applied_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    applied_at = models.DateTimeField(default=timezone.now, editable=False)
+
+    class Meta:
+        ordering = ['application_id']
+
+
+class Cancellation(models.Model):
+    """The record of a cancelled bill / item(s): who asked, who approved, what was refunded, what happened to stock."""
+    cancellation_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='cancellations')
+    bill = models.ForeignKey(PharmacyBill, on_delete=models.PROTECT, related_name='cancellations')
+    scope = models.CharField(max_length=5, choices=[('BILL', 'Whole bill'), ('ITEMS', 'Items')])
+    reason = models.CharField(max_length=500)
+    amount_cancelled = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    amount_refunded = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    requested_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    approved_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    within_window = models.BooleanField(default=False)
+    refund_payment = models.ForeignKey(Payment, on_delete=models.PROTECT, null=True, blank=True, related_name='cancellations')
+    detail = models.JSONField(default=list, help_text='Per line: what was cancelled and what happened to the stock.')
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+
+    class Meta:
+        ordering = ['-cancellation_id']
+
+
+class RefundRequest(models.Model):
+    """A cancel-and-refund asked for after the refund window — waits for a manager (D44)."""
+    STATUS_CHOICES = [('PENDING', 'Pending'), ('APPROVED', 'Approved'), ('REJECTED', 'Rejected')]
+    request_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='refund_requests')
+    bill = models.ForeignKey(PharmacyBill, on_delete=models.PROTECT, related_name='refund_requests')
+    scope = models.CharField(max_length=5, choices=[('BILL', 'Whole bill'), ('ITEMS', 'Items')])
+    items = models.JSONField(default=list)
+    reason = models.CharField(max_length=500)
+    amount = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    method = models.CharField(max_length=6, blank=True, default='')
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='PENDING', db_index=True)
+    requested_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    requested_at = models.DateTimeField(default=timezone.now, editable=False)
+    decided_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decision_note = models.CharField(max_length=300, blank=True, default='')
+    cancellation = models.ForeignKey(Cancellation, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+
+    class Meta:
+        ordering = ['-request_id']
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Stage 6D — manager-approved patient credit (D48)
+# ═══════════════════════════════════════════════════════════════════
+
+class CreditAccount(models.Model):
+    """Money a patient still owes after a manager approved credit. One account per approval. Paid down through the Payment ledger."""
+    STATUS_CHOICES = [('OPEN', 'Open'), ('CLOSED', 'Closed')]
+    account_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='credit_accounts')
+    patient = models.ForeignKey('reception.Patient', on_delete=models.PROTECT, related_name='credit_accounts')
+    approved_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    balance = models.DecimalField(max_digits=12, decimal_places=2)
+    due_date = models.DateField(null=True, blank=True)
+    approved_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    approved_at = models.DateTimeField(default=timezone.now, editable=False)
+    status = models.CharField(max_length=6, choices=STATUS_CHOICES, default='OPEN', db_index=True)
+
+    class Meta:
+        ordering = ['-account_id']
+        constraints = [models.CheckConstraint(condition=models.Q(balance__gte=0), name='credit_balance_not_negative')]
+
+
+class CreditRequest(models.Model):
+    """A pharmacist's or receptionist's ask to put a patient's unpaid balance on credit. Only a manager decides (D48)."""
+    STATUS_CHOICES = [('REQUESTED', 'Requested'), ('APPROVED', 'Approved'), ('REJECTED', 'Rejected')]
+    request_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='credit_requests')
+    patient = models.ForeignKey('reception.Patient', on_delete=models.PROTECT, related_name='credit_requests')
+    bills = models.ManyToManyField(PharmacyBill, related_name='credit_requests')
+    amount = models.DecimalField(max_digits=12, decimal_places=2, help_text='Balance of the chosen bills when asked.')
+    reason = models.CharField(max_length=500)
+    responsible_name = models.CharField(max_length=150)
+    responsible_phone = models.CharField(max_length=30)
+    responsible_relation = models.CharField(max_length=60)
+    due_date = models.DateField(null=True, blank=True)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='REQUESTED', db_index=True)
+    requested_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    requested_at = models.DateTimeField(default=timezone.now, editable=False)
+    decided_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decision_note = models.CharField(max_length=300, blank=True, default='')
+    account = models.OneToOneField(CreditAccount, on_delete=models.SET_NULL, null=True, blank=True, related_name='request')
+
+    class Meta:
+        ordering = ['-request_id']
+
+
+class CreditBill(models.Model):
+    """One bill moved onto a credit account, and the amount that was put on credit."""
+    id = models.AutoField(primary_key=True)
+    account = models.ForeignKey(CreditAccount, on_delete=models.PROTECT, related_name='credit_bills')
+    bill = models.OneToOneField(PharmacyBill, on_delete=models.PROTECT, related_name='credit_link')
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+
+    class Meta:
+        ordering = ['id']
+
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Stage 8 — manager waiver of a pending amount (D14/D21) and lab charges billed to a stay (D53)
+# ═══════════════════════════════════════════════════════════════════
+
+class WaiverRequest(models.Model):
+    """
+    A DOCTOR, PHARMACIST or RECEPTION user asks a manager to CANCEL (not defer) a pending amount so a discharge can proceed.
+    Only a manager decides, never the requester. Differs from credit (D48): credit is still owed, a waiver is forgiven.
+    """
+    STATUS_CHOICES = [('REQUESTED', 'Requested'), ('APPROVED', 'Approved'), ('REJECTED', 'Rejected')]
+    CATEGORY_CHOICES = [
+        ('PATIENT_UNABLE', 'Patient unable to pay'), ('BILLING_ERROR', 'Billing error'),
+        ('GOODWILL', 'Goodwill / complaint'), ('EMERGENCY', 'Emergency'), ('OTHER', 'Other'),
+    ]
+    request_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='waiver_requests')
+    consultation = models.ForeignKey('doctor.Consultation', on_delete=models.PROTECT, related_name='waiver_requests')
+    stay = models.ForeignKey('doctor.Stay', on_delete=models.PROTECT, null=True, blank=True, related_name='waiver_requests')
+    patient = models.ForeignKey('reception.Patient', on_delete=models.PROTECT, related_name='waiver_requests')
+    amount = models.DecimalField(max_digits=12, decimal_places=2, help_text='Pending amount asked to be cancelled.')
+    category = models.CharField(max_length=16, choices=CATEGORY_CHOICES)
+    reason = models.CharField(max_length=500)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='REQUESTED', db_index=True)
+    requested_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, related_name='+')
+    requested_role = models.CharField(max_length=20, blank=True, default='')
+    requested_at = models.DateTimeField(default=timezone.now, editable=False)
+    decided_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    decided_at = models.DateTimeField(null=True, blank=True)
+    decision_note = models.CharField(max_length=300, blank=True, default='')
+    release_medicines = models.BooleanField(default=False, help_text='Manager ticked: a waived prescribed-medicines bill is dispensed.')
+    amount_waived = models.DecimalField(max_digits=12, decimal_places=2, default=0, help_text='What was actually cancelled on approval.')
+
+    class Meta:
+        ordering = ['-request_id']
+
+
+class WaiverBill(models.Model):
+    """How much of an approved waiver was applied to one bill. The bill and all its items stay on record ("Cancelled by manager")."""
+    id = models.AutoField(primary_key=True)
+    waiver = models.ForeignKey(WaiverRequest, on_delete=models.PROTECT, related_name='waiver_bills')
+    bill = models.ForeignKey(PharmacyBill, on_delete=models.PROTECT, related_name='waiver_links')
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+
+    class Meta:
+        ordering = ['id']
+
+
+class LabStayLink(models.Model):
+    """
+    A lab bill that is billed to a stay (hospital-run lab, D53) instead of being paid at the lab counter.
+      LINKED   created with the lab bill; not on a discharge bill yet.   ON_BILL  copied to the issued discharge bill.
+      SETTLED  the discharge bill covered it (LabBill marked PAID by the controlled service).   RELEASED  unlinked (stay never discharged / cancelled).
+    The lab module's own fields stay the only source of the lab amount; this table only records the stay link.
+    """
+    STATUS_CHOICES = [('LINKED', 'Linked'), ('ON_BILL', 'On discharge bill'), ('SETTLED', 'Settled'), ('RELEASED', 'Released')]
+    link_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='lab_stay_links')
+    stay = models.ForeignKey('doctor.Stay', on_delete=models.PROTECT, related_name='lab_links')
+    consultation = models.ForeignKey('doctor.Consultation', on_delete=models.PROTECT, related_name='lab_links')
+    lab_bill = models.OneToOneField('lab.LabBill', on_delete=models.PROTECT, related_name='stay_link')
+    final_bill = models.ForeignKey(PharmacyBill, on_delete=models.SET_NULL, null=True, blank=True, related_name='lab_links')
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='LINKED', db_index=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+    settled_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['link_id']
+
+
+
+# ───────────────────────── Stage 9: reconciliation runs ─────────────────────────
+
+class ReconciliationRun(models.Model):
+    """
+    One execution of a reconciliation (nightly or by hand). Append-only: a run is never edited or deleted.
+    `details` holds the problems found (capped, see pharmacist/reconciliation.py) so the page can show them without re-running.
+    """
+    KIND_CHOICES = [('STOCK', 'Stock'), ('PAYMENTS', 'Payments'), ('DATA', 'Data checks')]
+    STATUS_CHOICES = [('CLEAN', 'Clean'), ('MISMATCH', 'Mismatch'), ('FAILED', 'Failed to run')]
+    TRIGGER_CHOICES = [('SCHEDULED', 'Scheduled'), ('MANUAL', 'Run now')]
+
+    run_id = models.AutoField(primary_key=True)
+    branch = models.ForeignKey('administration.Branch', on_delete=models.PROTECT, related_name='reconciliation_runs')
+    kind = models.CharField(max_length=10, choices=KIND_CHOICES)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES)
+    problem_count = models.PositiveIntegerField(default=0)
+    details = models.JSONField(default=list, blank=True)
+    trigger = models.CharField(max_length=10, choices=TRIGGER_CHOICES, default='SCHEDULED')
+    run_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='reconciliation_runs')
+    started_at = models.DateTimeField(default=timezone.now)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-started_at', '-run_id']
+        indexes = [models.Index(fields=['branch', 'kind', 'started_at'], name='recon_branch_kind_started_idx')]
+
+    def __str__(self):
+        return f"{self.kind} {self.status} ({self.problem_count}) {self.started_at:%Y-%m-%d %H:%M}"
+
+
+# Bill-based stock entry / returns (Purchase Bills) — defined in their own module, registered here so
+# Django discovers them. Must stay at the bottom: they reference Medicine/MedicineBatch above.
+from .purchase_models import (  # noqa: E402,F401
+    BillStatus, PurchaseBill, PurchaseBillItem, PurchaseReturnBill, PurchaseReturnItem,
+)

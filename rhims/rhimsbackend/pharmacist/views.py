@@ -10,6 +10,7 @@
 #
 # ═════════════════════════════════════════════════════════════════════════════
 from rest_framework.decorators import api_view, permission_classes
+from django.conf import settings
 from django.db import transaction, models, IntegrityError
 from django.db.models import Q, Sum, Case, When, IntegerField
 from django.shortcuts import get_object_or_404
@@ -27,6 +28,14 @@ def _safe_detail(exc):
     identical helper for rationale."""
     from django.conf import settings
     return str(exc) if settings.DEBUG else "An internal error occurred. Please try again or contact support."
+
+
+def _bill_has_lines(bill):
+    """True when the bill holds at least one LIVE line of any kind (Stage 4: includes bedside lines, ignores voided ones)."""
+    return (bill.medicine_items.exists() or bill.general_items.exists()
+            or bill.procedure_items.filter(voided=False).exists()
+            or bill.administered_items.filter(voided=False).exists()
+            or bill.supply_items.filter(voided=False).exists())
 
 
 def _scoped_bill_or_404(request, bill_id, qs=None):
@@ -223,6 +232,8 @@ class BillListView(APIView):
             .order_by('-bill_id')
         )
         qs = scope_queryset_to_branch(qs, request.user, branch_field='branch', branch_id=request.query_params.get('branch'))
+        # Stage 4: nurse-recorded TREATMENT bills have their own endpoints (/treatment-bills/); the existing list is unchanged.
+        qs = qs.exclude(bill_kind__in=('TREATMENT', 'OP_TREATMENT', 'INTERIM', 'TOPUP', 'FINAL'))
 
         # Accept both 'bill_status' and 'status' params (frontend sends 'status')
         bill_status = (
@@ -565,9 +576,24 @@ class CreateBillView(APIView):
                 patient=patient,
                 prescription=None,
                 bill_date=today,
+                bill_kind='STANDARD',      # Stage 4: a nurse-recorded TREATMENT bill is a different bill (D50) and must not block this one
             ).exclude(bill_status__in=['CANCELLED', 'PAID']).first()
 
             if existing_patient_bill:
+                # When OP_NURSE_CHARGES_ON_PHARMACY_BILL is on, the nurse may have opened this STANDARD
+                # bill first. The pharmacist reuses it rather than getting a 409 (spec: D50 reuse rule).
+                if getattr(settings, 'OP_NURSE_CHARGES_ON_PHARMACY_BILL', True) and existing_patient_bill.bill_status == 'OPEN':
+                    return Response(
+                        {
+                            'message': (
+                                f'Reusing existing open pharmacy bill '
+                                f'(Bill #{existing_patient_bill.bill_number}) opened earlier this visit.'
+                            ),
+                            'bill': PharmacyBillSerializer(existing_patient_bill).data,
+                            'resumed': True,
+                        },
+                        status=status.HTTP_200_OK,
+                    )
                 return Response(
                     {
                         'error': (
@@ -585,31 +611,51 @@ class CreateBillView(APIView):
 
         patient_name = f'{patient.first_name} {patient.last_name}'.strip() if patient else ''
 
-        try:
-            bill = PharmacyBill.objects.create(
+        reused_nurse_bill = None
+        if prescription and getattr(settings, 'OP_NURSE_CHARGES_ON_PHARMACY_BILL', True):
+            reused_nurse_bill = PharmacyBill.objects.select_for_update().filter(
                 is_walkin=False,
-                patient=patient,
-                patient_name=patient_name,
-                consultation_bill=consultation_bill,
-                prescription=prescription,
-                bill_status='DRAFT',
-                payment_status='PENDING',
-                notes=notes,
-            )
-        except Exception as exc:
-            error_str = str(exc).lower()
-            if 'prescription_id' in error_str or 'no column' in error_str or 'does not exist' in error_str:
-                return Response(
-                    {
-                        'error': (
-                            'Database schema is outdated. '
-                            'Run: python manage.py migrate pharmacist'
-                        ),
-                        'detail': _safe_detail(exc),
-                    },
-                    status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                consultation=prescription.consultation,
+                prescription__isnull=True,
+                bill_kind='STANDARD',
+                bill_status='OPEN',
+            ).order_by('-bill_id').first()
+
+        if reused_nurse_bill:
+            bill = reused_nurse_bill
+            bill.prescription = prescription
+            if consultation_bill and not bill.consultation_bill_id:
+                bill.consultation_bill = consultation_bill
+            if notes and not bill.notes:
+                bill.notes = notes
+            bill.save()
+        else:
+            try:
+                bill = PharmacyBill.objects.create(
+                    is_walkin=False,
+                    patient=patient,
+                    patient_name=patient_name,
+                    consultation=prescription.consultation if prescription else None,
+                    consultation_bill=consultation_bill,
+                    prescription=prescription,
+                    bill_status='DRAFT',
+                    payment_status='PENDING',
+                    notes=notes,
                 )
-            raise
+            except Exception as exc:
+                error_str = str(exc).lower()
+                if 'prescription_id' in error_str or 'no column' in error_str or 'does not exist' in error_str:
+                    return Response(
+                        {
+                            'error': (
+                                'Database schema is outdated. '
+                                'Run: python manage.py migrate pharmacist'
+                            ),
+                            'detail': _safe_detail(exc),
+                        },
+                        status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    )
+                raise
 
         # Auto-add prescribed medicines
         added_medicines  = []
@@ -655,46 +701,38 @@ class CreateBillView(APIView):
                     })
                     continue
 
-                best_batch = MedicineBatch.objects.filter(
-                    medicine=rx_item.medicine,
-                    status='ACTIVE',
-                    quantity__gte=rx_item.quantity,
-                ).exclude(
-                    expiry_date__lt=timezone.localdate()
-                ).order_by('expiry_date', '-batch_id').first()
-
-                if not best_batch:
-                    current_stock = (
-                        MedicineBatch.objects.filter(
-                            medicine=rx_item.medicine, status='ACTIVE'
-                        ).exclude(expiry_date__lt=timezone.localdate())
-                        .aggregate(t=Sum('quantity'))['t'] or 0
-                    )
+                # Split across batches (oldest expiry first) and never from an expired batch.
+                from .allocation import AllocationError, plan_auto_allocation
+                try:
+                    plan = plan_auto_allocation(rx_item.medicine, rx_item.quantity, bill.branch, bill)
+                except AllocationError as exc:
                     failed_medicines.append({
                         'prescription_item_id': rx_item.item_id,
                         'medicine_name': rx_item.medicine_name or 'Unknown',
-                        'reason': (
-                            f'Insufficient stock (need: {rx_item.quantity}, available: {current_stock}).'
-                        ),
+                        'reason': exc.message,
                     })
                     continue
 
                 try:
-                    med_item = PharmacyBillMedicineItem.objects.create(
-                        bill=bill,
-                        batch=best_batch,
-                        quantity=rx_item.quantity,
-                        prescription_item=rx_item,
-                    )
-                    added_medicines.append({
-                        'prescription_item_id': rx_item.item_id,
-                        'medicine_name': rx_item.medicine_name or getattr(rx_item, 'display_name', ''),
-                        'batch_number': best_batch.batch_number,
-                        'quantity': rx_item.quantity,
-                        'item_id': med_item.item_id,
-                        'unit_mrp': str(med_item.unit_mrp),
-                        'item_total': str(med_item.item_total),
-                    })
+                    lines = []
+                    with transaction.atomic():
+                        for best_batch, take in plan:
+                            med_item = PharmacyBillMedicineItem.objects.create(
+                                bill=bill,
+                                batch=best_batch,
+                                quantity=take,
+                                prescription_item=rx_item,
+                            )
+                            lines.append({
+                                'prescription_item_id': rx_item.item_id,
+                                'medicine_name': rx_item.medicine_name or getattr(rx_item, 'display_name', ''),
+                                'batch_number': best_batch.batch_number,
+                                'quantity': take,
+                                'item_id': med_item.item_id,
+                                'unit_mrp': str(med_item.unit_mrp),
+                                'item_total': str(med_item.item_total),
+                            })
+                    added_medicines.extend(lines)
                 except Exception as exc:
                     logger.warning("Failed to dispense prescription item %s: %s", rx_item.item_id, exc)
                     failed_medicines.append({
@@ -889,6 +927,9 @@ class AddMedicineItemView(APIView):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
+        if not serializer.validated_data.get('batch_id'):
+            return self._add_split(request, bill, serializer.validated_data)
+
         batch_id = serializer.validated_data['batch_id']
         quantity = serializer.validated_data['quantity']
         batch    = get_object_or_404(MedicineBatch, pk=batch_id, medicine__branch=bill.branch)
@@ -952,6 +993,60 @@ class AddMedicineItemView(APIView):
                     "Stock will be deducted when bill is marked PAID."
                 ),
                 'item': PharmacyBillMedicineItemSerializer(med_item).data,
+                'bill': PharmacyBillSerializer(bill).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+    def _add_split(self, request, bill, vd):
+        """
+        Medicine added by NAME (system picks batches, oldest expiry first) or by a pharmacist-chosen split across batches.
+        One bill line per batch, all linked to the same prescription item, in the same transaction.
+        """
+        from .allocation import AllocationError, plan_auto_allocation, plan_manual_allocation
+
+        prescription_item = None
+        if vd.get('prescription_item_id'):
+            from doctor.models import PrescriptionItem
+            pi_qs = scope_queryset_to_branch(
+                PrescriptionItem.objects.all(), request.user,
+                branch_field='prescription__consultation__patient__branch',
+            )
+            prescription_item = get_object_or_404(pi_qs, pk=vd['prescription_item_id'])
+            if bill.prescription_id and prescription_item.prescription_id != bill.prescription_id:
+                return Response({'error': "This prescription item does not belong to the bill's prescription."},
+                                status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            if vd.get('allocations'):
+                plan = plan_manual_allocation(vd['allocations'], bill.branch, bill)
+                medicine = plan[0][0].medicine
+            else:
+                medicine = get_object_or_404(Medicine, pk=vd['medicine_id'], branch=bill.branch)
+                plan = plan_auto_allocation(medicine, vd['quantity'], bill.branch, bill)
+        except AllocationError as e:
+            return Response({'error': e.message, **e.extra}, status=status.HTTP_400_BAD_REQUEST)
+
+        if prescription_item and prescription_item.medicine_id and prescription_item.medicine_id != medicine.pk:
+            return Response({'error': 'These batches are not of the prescribed medicine.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        items = []
+        for batch, qty in plan:
+            line = PharmacyBillMedicineItem(bill=bill, batch=batch, quantity=qty, prescription_item=prescription_item)
+            line.save()
+            items.append(line)
+        _recalculate_bill_totals(bill)
+        bill.refresh_from_db()
+
+        total_qty = sum(q for _, q in plan)
+        split = ', '.join(f'{b.batch_number}: {q}' for b, q in plan)
+        return Response(
+            {
+                'message': f"Medicine '{medicine.name}' x{total_qty} added to bill ({split}). "
+                           "Stock will be deducted when bill is marked PAID.",
+                'item': PharmacyBillMedicineItemSerializer(items[0]).data,
+                'items': PharmacyBillMedicineItemSerializer(items, many=True).data,
                 'bill': PharmacyBillSerializer(bill).data,
             },
             status=status.HTTP_201_CREATED,
@@ -1129,7 +1224,7 @@ class TransitionBillToOpenView(APIView):
             )
 
         # Ensure bill has at least one item
-        has_items = bill.medicine_items.exists() or bill.procedure_items.exists() or bill.general_items.exists()
+        has_items = _bill_has_lines(bill)
         if not has_items:
             return Response(
                 {
@@ -1191,7 +1286,7 @@ class CompleteBillView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if not (bill.medicine_items.exists() or bill.procedure_items.exists() or bill.general_items.exists()):
+        if not _bill_has_lines(bill):
             return Response(
                 {'error': 'Cannot complete an empty bill. Add at least one item first.'},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -1259,24 +1354,36 @@ class MarkBillPaidView(APIView):
         payment_method = serializer.validated_data.get('payment_method', bill.payment_method)
         upi_reference  = serializer.validated_data.get('upi_reference')
 
-        bill.payment_status = 'PAID'
-        bill.payment_method = payment_method
-        if upi_reference:
-            bill.upi_reference = upi_reference
-        bill.bill_status = 'PAID'
-        bill.save()
+        # Stage 6B: every payment goes through the ledger (receipt number, balance, audit). Bills that cannot be a ledger
+        # row (zero total, or the legacy 'OTHER' method) keep the original single-payment path unchanged.
+        from clinical.services import ClinicalError
+        from pharmacist import payments as ledger
+        if payment_method in ledger.METHODS and bill.total_amount > 0:
+            try:
+                ledger.record_payment(request.user, bill.pk, ledger.balance(bill), payment_method, upi_reference or '')
+            except ClinicalError as exc:
+                transaction.set_rollback(True)
+                return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            bill.refresh_from_db()
+        else:
+            bill.payment_status = 'PAID'
+            bill.payment_method = payment_method
+            if upi_reference:
+                bill.upi_reference = upi_reference
+            bill.bill_status = 'PAID'
+            bill.save()
 
-        try:
-            bill.finalize_dispense()
-        except ValidationError as exc:
-            transaction.set_rollback(True)
-            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            try:
+                bill.finalize_dispense()
+            except ValidationError as exc:
+                transaction.set_rollback(True)
+                return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         # Auto-forward to reception now that the bill is PAID + dispensed —
         # this used to require a separate manual "Send to Reception" click
         # (see SendBillToReceptionView below), which is redundant once the
         # bill has already reached its final state here.
-        if not bill.sent_to_reception:
+        if not bill.sent_to_reception and bill.bill_kind not in ('TREATMENT', 'OP_TREATMENT', 'INTERIM', 'TOPUP', 'FINAL'):
             bill.sent_to_reception = True
             bill.sent_to_reception_at = timezone.now()
             bill.sent_to_reception_by = request.user
@@ -1403,6 +1510,10 @@ class CancelBillView(APIView):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
+        from pharmacist import payments as ledger
+        if ledger.paid_amount(bill) > 0:
+            return Response({'error': 'Money has been received on this bill. Use Cancel & refund so the payment is refunded first.',
+                             'code': 'refund_required'}, status=status.HTTP_400_BAD_REQUEST)
         try:
             bill.cancel_bill()
         except ValidationError as exc:
@@ -1460,6 +1571,14 @@ class RemoveMedicineItemView(APIView):
             return Response({'error': 'quantity must be an integer.'}, status=status.HTTP_400_BAD_REQUEST)
         if quantity <= 0:
             return Response({'error': 'quantity must be at least 1.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        from pharmacist.expiry import expired_message, is_expired
+        if is_expired(med_item.batch.expiry_date):
+            return Response(
+                {'error': expired_message(med_item.batch.batch_number, med_item.batch.medicine.name, med_item.batch.expiry_date),
+                 'expiry_date': str(med_item.batch.expiry_date)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         if med_item.batch.quantity < quantity:
             return Response(
@@ -1613,7 +1732,7 @@ class MedicineListView(APIView):
     permission_classes = [IsAuthenticated, IsAdminOrPharmacist]
 
     def get(self, request):
-        qs = Medicine.objects.prefetch_related('batches').order_by('name')
+        qs = Medicine.objects.prefetch_related('batches', 'procedures_using').order_by('name')
         qs = scope_queryset_to_branch(qs, request.user, branch_field='branch', branch_id=request.query_params.get('branch'))
 
         if request.query_params.get('show_inactive', 'false').lower() != 'true':
@@ -1646,7 +1765,7 @@ class MedicineDetailView(APIView):
 
     def get(self, request, pk):
         qs = scope_queryset_to_branch(
-            Medicine.objects.prefetch_related('batches'), request.user, branch_field='branch'
+            Medicine.objects.prefetch_related('batches', 'procedures_using'), request.user, branch_field='branch'
         )
         medicine = get_object_or_404(qs, pk=pk)
         return Response(MedicineWithBatchesSerializer(medicine).data)
@@ -1675,6 +1794,10 @@ class MedicineCreateView(APIView):
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         medicine = Medicine.objects.create(branch=branch, **serializer.validated_data)
+        if medicine.is_controlled:
+            from administration.audit import log_audit
+            log_audit(request.user, 'Pharmacy', 'CREATE', medicine,
+                      label=f"Medicine {medicine.name}: created as controlled", extra="is_controlled True", branch=branch)
         return Response(
             {'message': 'Medicine created.', 'medicine': MedicineSerializer(medicine).data},
             status=status.HTTP_201_CREATED,
@@ -1694,9 +1817,27 @@ class MedicineUpdateView(APIView):
         )
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        for attr, value in serializer.validated_data.items():
+        controlled_before = medicine.is_controlled
+        billing_before = medicine.billing_mode
+        validated = serializer.validated_data
+        if 'medicine_type' in validated and 'billing_mode' not in validated and validated['medicine_type'] != medicine.medicine_type:
+            # D52: changing the form re-derives the default; an explicit choice in the same request still wins.
+            from .models import default_billing_mode
+            medicine.billing_mode = default_billing_mode(validated['medicine_type'])
+        for attr, value in validated.items():
             setattr(medicine, attr, value)
         medicine.save()
+        if medicine.billing_mode != billing_before:
+            from administration.audit import log_audit
+            log_audit(request.user, 'Pharmacy', 'UPDATE', medicine,
+                      label=f"Medicine {medicine.name}: billing mode",
+                      extra=f"billing_mode {billing_before} -> {medicine.billing_mode}", branch=medicine.branch)
+        if medicine.is_controlled != controlled_before:
+            # Stage 2B: the controlled flag drives the co-sign rule, so its change is audited explicitly.
+            from administration.audit import log_audit
+            log_audit(request.user, 'Pharmacy', 'UPDATE', medicine,
+                      label=f"Medicine {medicine.name}: controlled flag",
+                      extra=f"is_controlled {controlled_before} -> {medicine.is_controlled}", branch=medicine.branch)
         return Response(
             {'message': 'Medicine updated.', 'medicine': MedicineSerializer(medicine).data}
         )
@@ -1751,7 +1892,10 @@ class MedicineSearchView(APIView):
         else:
             qs = qs.order_by('name')
 
-        qs = qs[:limit]
+        qs = list(qs[:limit])
+        # Stage 2 (additive): real availability = approved, non-expired, unreserved stock. No prices.
+        from clinical.availability import medicine_availability
+        availability = medicine_availability([m.medicine_id for m in qs])
         recent_set = set(recent_ids)
         results = []
         for med in qs:
@@ -1774,6 +1918,9 @@ class MedicineSearchView(APIView):
                 'route_display': med.get_default_route_display(),
                 'is_active': med.is_active,
                 'is_recent': med.medicine_id in recent_set,
+                'available_quantity': availability[med.medicine_id]['available_quantity'],
+                'out_of_stock': availability[med.medicine_id]['out_of_stock'],
+                'is_controlled': med.is_controlled,        # Stage 2B: lets the prescription form show the indication
             })
 
         return Response({'count': len(results), 'results': results})
@@ -1831,12 +1978,30 @@ class BatchDetailView(APIView):
         return Response(MedicineBatchDetailSerializer(batch).data)
 
 
+def _legacy_stock_entry_blocked(what):
+    """Stock now enters/leaves through Stock Bills (purchase-bills / purchase-returns), where the manager approves.
+    The old one-step endpoints answer with this 400 unless settings.PHARMACY_REQUIRE_STOCK_BILLS is False
+    (an emergency switch back to the old behaviour)."""
+    from django.conf import settings as dj_settings
+    if getattr(dj_settings, 'PHARMACY_REQUIRE_STOCK_BILLS', True):
+        return Response(
+            {'error': f'{what} is now done through Stock Bills: enter the provider bill, add the items and '
+                      f'submit it for manager approval.', 'code': 'USE_STOCK_BILLS'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return None
+
+
 class BatchCreateView(APIView):
     """POST /api/pharmacist/batches/create/"""
     permission_classes = [IsAuthenticated, IsAdminOrPharmacist]
 
     @transaction.atomic
     def post(self, request):
+        blocked = _legacy_stock_entry_blocked('Adding stock')
+        if blocked:
+            return blocked
+
         serializer = MedicineBatchWriteSerializer(data=request.data, context={'user': request.user})
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -1906,6 +2071,16 @@ class BatchUpdateView(APIView):
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
         serializer.validated_data.pop('medicine_id', None)
+        new_qty = serializer.validated_data.get('quantity')
+        if new_qty is not None and new_qty > old_qty:
+            from django.conf import settings as dj_settings
+            if getattr(dj_settings, 'PHARMACY_REQUIRE_STOCK_BILLS', True):
+                return Response(
+                    {'error': 'Stock cannot be increased by editing a batch. Enter the provider bill under '
+                              'Stock Bills so the manager can approve it. (You can still reduce a quantity to '
+                              'correct a count.)', 'code': 'USE_STOCK_BILLS'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         for attr, value in serializer.validated_data.items():
             setattr(batch, attr, value)
         batch.save()
@@ -1944,6 +2119,10 @@ class BatchReturnToProviderView(APIView):
 
     @transaction.atomic
     def post(self, request, batch_id):
+        blocked = _legacy_stock_entry_blocked('Returning stock to a provider')
+        if blocked:
+            return blocked
+
         batch_qs = scope_queryset_to_branch(MedicineBatch.objects.all(), request.user, branch_field='medicine__branch')
         batch = get_object_or_404(batch_qs, pk=batch_id)
         
@@ -2122,13 +2301,23 @@ class PrescriptionQueueListView(APIView):
     GET /api/pharmacist/prescriptions/
 
     Query params:
-    - date   : YYYY-MM-DD — filter by consultation date (optional)
+    - date   : YYYY-MM-DD — filter by the PRESCRIPTION's own date (optional; Task 4: not the consultation's
+               first-visit date, so a prescription written on day 3 of a stay shows up on day 3)
+    - status : pending (default: nothing billed yet) | billed (billed, unpaid) | dispensed | all
     - search : free text over patient name / MRD / OP number / doctor name
+
+    Pending view: stay prescriptions of any age, outpatient ones only from the last 7 days, so old uncollected
+    outpatient prescriptions do not clutter it.
+    prescription_status: PENDING | BILLED_UNPAID | DISPENSED   (billed-unpaid is NOT dispensed)
     """
     permission_classes = [IsAuthenticated, IsAdminOrPharmacist]
+    PENDING_OP_WINDOW_DAYS = 7
 
     def get(self, request):
-        from doctor.models import Prescription
+        from datetime import timedelta
+        from django.db.models import Exists, OuterRef
+        from django.utils import timezone
+        from doctor.models import Prescription, Stay
 
         qs = (
             Prescription.objects
@@ -2144,13 +2333,40 @@ class PrescriptionQueueListView(APIView):
                 'consultation__doctor_user',
             )
             .prefetch_related('items__medicine')
-            .order_by('-consultation__consultation_date', '-prescription_id')
+            .order_by('-prescription_date', '-prescription_id')
         )
         qs = scope_queryset_to_branch(qs, request.user, branch_field='consultation__patient__branch', branch_id=request.query_params.get('branch'))
 
         date = request.query_params.get('date')
         if date:
-            qs = qs.filter(consultation__consultation_date=date)
+            qs = qs.filter(prescription_date=date)
+
+        view = (request.query_params.get('status') or 'pending').strip().lower()
+        if view not in ('pending', 'billed', 'dispensed', 'all'):
+            return Response({'error': "status must be one of: pending, billed, dispensed, all."}, status=400)
+        live_bills = PharmacyBill.objects.filter(prescription_id=OuterRef('pk')).exclude(bill_status='CANCELLED')
+        qs = qs.annotate(_has_bill=Exists(live_bills),
+                         _has_paid=Exists(live_bills.filter(bill_status='PAID')))
+        if view == 'pending':
+            qs = qs.filter(_has_bill=False)
+            has_stay = Exists(Stay.objects.filter(consultation_id=OuterRef('consultation_id')))
+            cutoff = timezone.localdate() - timedelta(days=self.PENDING_OP_WINDOW_DAYS)
+            qs = qs.annotate(_has_stay=has_stay)
+            if date:
+                pass                                     # an explicit day was asked for: show it as it is
+            else:
+                from django.db.models import Q
+                qs = qs.filter(Q(_has_stay=True) | Q(prescription_date__gte=cutoff))
+        elif view == 'billed':
+            qs = qs.filter(_has_bill=True, _has_paid=False)
+        elif view == 'dispensed':
+            qs = qs.filter(_has_paid=True)
+
+        stay_by_consultation = {}
+        for st in Stay.objects.filter(consultation_id__in=qs.values('consultation_id')).order_by('stay_id'):
+            prev = stay_by_consultation.get(st.consultation_id)
+            if prev is None or st.status == 'ACTIVE' or prev.status != 'ACTIVE':
+                stay_by_consultation[st.consultation_id] = st
 
         prescription_ids = list(qs.values_list('prescription_id', flat=True))
         bills_by_prescription = {
@@ -2159,6 +2375,9 @@ class PrescriptionQueueListView(APIView):
                 prescription_id__in=prescription_ids
             ).exclude(bill_status='CANCELLED')
         }
+
+        from pharmacist.bedside import treatment_items_by_consultation
+        treatment_map = treatment_items_by_consultation({rx.consultation_id for rx in qs if rx.consultation_id})
 
         consultations_by_id = {}
         results = []
@@ -2174,7 +2393,7 @@ class PrescriptionQueueListView(APIView):
             elif bill.bill_status == 'PAID':
                 rx_status = 'DISPENSED'
             else:
-                rx_status = 'PARTIALLY_DISPENSED'
+                rx_status = 'BILLED_UNPAID'              # Task 4: billed but not paid/dispensed — not "dispensed"
 
             items_data = []
             for item in rx.items.all():
@@ -2194,6 +2413,8 @@ class PrescriptionQueueListView(APIView):
             rx_data = {
                 'prescription_id': rx.prescription_id,
                 'prescription_status': rx_status,
+                'prescription_date': rx.prescription_date,
+                'prescription_type': rx.prescription_type,
                 'notes': rx.notes or '',
                 'items': items_data,
                 'bill_id': bill.bill_id if bill else None,
@@ -2216,7 +2437,13 @@ class PrescriptionQueueListView(APIView):
                     'patient_name': f'{patient.first_name} {patient.last_name}'.strip() if patient else 'Unknown',
                     'patient_mrd': patient.mrd_number if patient else '',
                     'doctor_name': consultation.get_doctor_name(),
+                    'stay': ({'stay_id': st.stay_id, 'stay_number': st.stay_number, 'stay_type': st.stay_type,
+                              'room_bed': st.room_bed, 'status': st.status,
+                              'badge': f"{st.stay_number}{' · ' + st.room_bed if st.room_bed else ''}"}
+                             if (st := stay_by_consultation.get(consultation.consultation_id)) else None),
                     'prescriptions': [],
+                    # Nurse give-now / treatment orders done for this visit (auto-fetched, read-only)
+                    'treatment_items': treatment_map.get(consultation.consultation_id, []),
                 }
                 consultations_by_id[consultation.consultation_id] = entry
                 results.append(entry)
@@ -2280,30 +2507,38 @@ class FetchPrescriptionMedicinesView(APIView):
             total_prescribed_qty += item.quantity
             batches   = []
             has_stock = False
+            total_usable = 0
 
             if item.medicine and item.medicine.branch_id == prescription.consultation.patient.branch_id:
+                # The doctor prescribed the MEDICINE, not a batch. Any batch with sellable stock can help cover it, so
+                # a batch is "available" when it has usable stock — NOT only when it alone holds the whole quantity.
+                # Oldest expiry first (FEFO); usable = quantity − stock reserved for READY bills.
                 active_batches = MedicineBatch.objects.filter(
                     medicine=item.medicine,
                     status='ACTIVE',
                     quantity__gt=0,
-                ).exclude(expiry_date__lt=today).order_by('-expiry_date').values(
-                    'batch_id', 'batch_number', 'quantity',
+                ).filter(Q(expiry_date__isnull=True) | Q(expiry_date__gt=today)).order_by(
+                    'expiry_date', 'batch_id').values(
+                    'batch_id', 'batch_number', 'quantity', 'allocated_quantity',
                     'mrp', 'gst_percentage', 'expiry_date',
                 )
 
                 for batch in active_batches:
-                    is_avail = batch['quantity'] >= item.quantity
+                    usable = max(batch['quantity'] - batch['allocated_quantity'], 0)
+                    if usable <= 0:
+                        continue
+                    total_usable += usable
                     batches.append({
                         'batch_id':      batch['batch_id'],
                         'batch_number':  batch['batch_number'],
                         'quantity':      batch['quantity'],
+                        'available_quantity': usable,
                         'mrp':           str(batch['mrp']),
                         'gst_percentage': str(batch['gst_percentage']),
-                        'expiry_date':   str(batch['expiry_date']),
-                        'is_available':  is_avail,
+                        'expiry_date':   str(batch['expiry_date']) if batch['expiry_date'] else None,
+                        'is_available':  True,
                     })
-                    if is_avail:
-                        has_stock = True
+                has_stock = total_usable > 0
 
                 if has_stock:
                     medicines_with_stock += 1
@@ -2330,6 +2565,9 @@ class FetchPrescriptionMedicinesView(APIView):
                 'instructions':         item.instructions or '',
                 'available_batches':    batches,
                 'has_available_batches': has_stock,
+                'total_available':      total_usable,
+                'stock_sufficient':     total_usable >= item.quantity,
+                'shortfall':            max(item.quantity - total_usable, 0),
             })
 
         response_data = {
@@ -2562,6 +2800,10 @@ class MedicineReturnToProviderCreateView(APIView):
 
     @transaction.atomic
     def post(self, request):
+        blocked = _legacy_stock_entry_blocked('Returning stock to a provider')
+        if blocked:
+            return blocked
+
         branch = get_user_branch(request.user) if not is_group_admin_user(request.user) else None
         serializer = MedicineReturnToProviderCreateSerializer(data=request.data, context={'branch': branch})
         
@@ -2727,7 +2969,7 @@ class MedicinesForReturnListView(APIView):
     permission_classes = [IsAuthenticated, IsAdminOrPharmacist]
 
     def get(self, request):
-        medicines = Medicine.objects.filter(is_active=True).prefetch_related('batches')
+        medicines = Medicine.objects.filter(is_active=True).prefetch_related('batches', 'procedures_using')
         medicines = scope_queryset_to_branch(medicines, request.user, branch_field='branch', branch_id=request.query_params.get('branch'))
         
         q = request.query_params.get('q', '').strip()
@@ -2934,6 +3176,17 @@ class SupplyDashboardSummaryView(APIView):
             value=Sum(models.F('quantity') * models.F('unit_cost'), output_field=models.DecimalField())
         )['value'] or 0
 
+        # Stage 3: the same stock at SELLING price (priced batches only), plus how much is still waiting for a price.
+        stock_batches = scope_queryset_to_branch(
+            SupplyBatch.objects.filter(supply_item__is_active=True, status='ACTIVE'),
+            request.user, branch_field='supply_item__branch', branch_id=request.query_params.get('branch'),
+        )
+        total_stock_mrp_value = stock_batches.filter(mrp__isnull=False).aggregate(
+            value=Sum(models.F('quantity') * models.F('mrp'), output_field=models.DecimalField())
+        )['value'] or 0
+        from .pricing import NEEDS_PRICE_Q
+        price_pending_batches = stock_batches.filter(NEEDS_PRICE_Q, quantity__gt=0, supply_item__is_billable=True).count()
+
         alerts_open = scope_queryset_to_branch(
             SupplyStockAlert.objects.filter(is_resolved=False), request.user, branch_field='supply_item__branch', branch_id=request.query_params.get('branch')
         ).count()
@@ -2949,11 +3202,17 @@ class SupplyDashboardSummaryView(APIView):
             ).aggregate(
                 value=Sum(models.F('quantity') * models.F('unit_cost'), output_field=models.DecimalField())
             )['value'] or 0
+            cat_mrp_value = SupplyBatch.objects.filter(
+                supply_item__in=cat_items, status='ACTIVE', mrp__isnull=False
+            ).aggregate(
+                value=Sum(models.F('quantity') * models.F('mrp'), output_field=models.DecimalField())
+            )['value'] or 0
             categories_breakdown.append({
                 'category': cat_key,
                 'category_display': cat_label,
                 'item_count': cat_item_count,
                 'total_stock_value': cat_value,
+                'total_stock_mrp_value': cat_mrp_value,
             })
 
         recent_usage = scope_queryset_to_branch(
@@ -2975,6 +3234,8 @@ class SupplyDashboardSummaryView(APIView):
             'total_items': total_items,
             'low_stock_count': low_stock_count,
             'total_stock_value': total_stock_value,
+            'total_stock_mrp_value': total_stock_mrp_value,
+            'price_pending_batches': price_pending_batches,
             'alerts_open': alerts_open,
             'categories_breakdown': categories_breakdown,
             'recent_usage': SupplyUsageLogSerializer(recent_usage, many=True).data,
@@ -3071,10 +3332,19 @@ class SupplyItemUpdateView(APIView):
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
         threshold_changed = 'low_stock_threshold' in serializer.validated_data
+        billable_before = item.is_billable
 
         for attr, value in serializer.validated_data.items():
             setattr(item, attr, value)
         item.save()
+        if item.is_billable != billable_before:
+            from administration.audit import log_audit
+            log_audit(request.user, 'Pharmacy', 'UPDATE', item,
+                      label=f"Supply item {item.name}: billable flag",
+                      extra=f"is_billable {billable_before} -> {item.is_billable}", branch=item.branch)
+            if item.is_billable:
+                from .pricing import flag_unpriced_batches
+                flag_unpriced_batches(request.user, item)       # stock with no MRP must now be priced before use
 
         if threshold_changed:
             _check_supply_alerts(item)
@@ -3088,6 +3358,10 @@ class AddStockView(APIView):
 
     @transaction.atomic
     def post(self, request, item_id):
+        blocked = _legacy_stock_entry_blocked('Adding supply stock')
+        if blocked:
+            return blocked
+
         qs = scope_queryset_to_branch(SupplyItem.objects.all(), request.user, branch_field='branch')
         item = get_object_or_404(qs, pk=item_id)
 
@@ -3105,12 +3379,28 @@ class AddStockView(APIView):
             from manager.models import Dealer
             get_object_or_404(Dealer, pk=dealer_id, branch=item.branch)
 
+        # Stage 3: the billable flag may be changed at the same time as stock is added (audited old -> new).
+        from administration.audit import log_audit
+        if 'is_billable' in data and data['is_billable'] != item.is_billable:
+            old_flag = item.is_billable
+            item.is_billable = data['is_billable']
+            item.save(update_fields=['is_billable', 'updated_at'])
+            log_audit(request.user, 'Pharmacy', 'UPDATE', item,
+                      label=f"Supply item {item.name}: billable flag",
+                      extra=f"is_billable {old_flag} -> {item.is_billable}", branch=item.branch)
+            if item.is_billable:
+                from .pricing import flag_unpriced_batches
+                flag_unpriced_batches(request.user, item)       # the NEW batch below is priced; older unpriced ones are not
+
         batch = SupplyBatch(
             supply_item=item,
             batch_number=data['batch_number'],
             quantity=quantity,
             original_quantity=quantity,
             unit_cost=data.get('unit_cost', 0),
+            mrp=data.get('mrp'),
+            gst_percentage=data.get('gst_percentage', 0),
+            price_pending=False,             # decision 2: new stock is priced at receipt (billable items need cost + MRP)
             supplier_name=data.get('supplier_name'),
             supplier_contact=data.get('supplier_contact'),
             invoice_number=data.get('invoice_number'),
@@ -3135,6 +3425,10 @@ class AddStockView(APIView):
             return Response({'error': message}, status=status.HTTP_400_BAD_REQUEST)
 
         _check_supply_alerts(item)
+        log_audit(request.user, 'Pharmacy', 'CREATE', batch,
+                  label=f"Supply batch {batch.batch_number} received ({item.name})",
+                  extra=f"cost {batch.unit_cost}, MRP {batch.mrp if batch.mrp is not None else '-'}, GST {batch.gst_percentage}%, "
+                        f"qty {batch.original_quantity}, billable {item.is_billable}", branch=item.branch)
 
         # OPTIONAL dealer link → auto-log a PENDING purchase transaction.
         if batch.dealer_id:
@@ -3165,8 +3459,14 @@ class UseStockView(APIView):
     """POST /api/pharmacist/supplies/items/<item_id>/use/ — FIFO deduction"""
     permission_classes = [IsAuthenticated, IsAdminOrPharmacist]
 
-    @transaction.atomic
     def post(self, request, item_id):
+        # Stage 9: a database lock conflict (InnoDB picks a deadlock victim, e.g. against the nurse path's parent-row locks)
+        # re-runs the whole action — the same safety net the nurse paths already use. Nothing is half-done: the victim rolled back.
+        from .deduction import run_with_deadlock_retry
+        return run_with_deadlock_retry(lambda: self._use(request, item_id), attempts=6)
+
+    @transaction.atomic
+    def _use(self, request, item_id):
         qs = scope_queryset_to_branch(SupplyItem.objects.all(), request.user, branch_field='branch')
         item = get_object_or_404(qs, pk=item_id)
 
@@ -3177,38 +3477,53 @@ class UseStockView(APIView):
         data = serializer.validated_data
         quantity_needed = data['quantity_used']
 
-        available = item.total_stock
+        # STAGE 9 / D27(a) — lock FIRST, in the same order as pharmacist/deduction.py
+        # (expiry ascending, nulls last, then batch_id), which removes the batch-order inversion between the two
+        # code paths; re-read availability only AFTER the locks are held. InnoDB can still pick a victim on
+        # parent-row (foreign-key) locks, which is why post() retries through run_with_deadlock_retry.
+        # The existing filter (ACTIVE, quantity > 0) is kept on purpose: the department-issue
+        # flow may still use price-pending stock, so this does NOT route through deduct_stock.
+        from .deduction import _order_by_expiry
+        # The nurse path's locking query joins the item row, so it takes the ITEM lock first; take it first here too (item, then batches)
+        # instead of discovering it later through the foreign-key check of the log insert (load-test deadlock, Stage 9).
+        SupplyItem.objects.select_for_update().get(pk=item.pk)
+        batches = list(
+            item.batches.select_for_update()
+            .filter(quantity__gt=0, status='ACTIVE')
+            .order_by(*_order_by_expiry())
+        )
+        available = sum(b.quantity for b in batches)
         if available < quantity_needed:
             return Response(
                 {'error': 'Insufficient stock.', 'available_stock': available},
                 status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        batches = list(
-            item.batches.select_for_update()
-            .filter(quantity__gt=0, status='ACTIVE')
-            .order_by('batch_id')
-        )
+            )                                            # nothing has been changed yet
 
         remaining = quantity_needed
-        primary_batch = batches[0] if batches else None
+        deducted = 0
+        primary_batch = None
 
         for batch in batches:
             if remaining <= 0:
                 break
-            deduct = min(batch.quantity, remaining)
-            batch.quantity -= deduct
+            take = min(batch.quantity, remaining)
+            # The row is locked and its quantity was read AFTER the lock, so a plain save is safe. It is a save() (not a queryset
+            # update) on purpose: the generic audit signal records the stock change, as it always has for this department issue.
+            batch.quantity -= take
             batch.save(update_fields=['quantity'])
-            remaining -= deduct
+            if primary_batch is None:
+                primary_batch = batch
+            remaining -= take
+            deducted += take
 
         log = SupplyUsageLog.objects.create(
             supply_item=item,
             batch=primary_batch,
-            quantity_used=quantity_needed,
+            quantity_used=deducted,                      # what was ACTUALLY deducted
             department=data.get('department'),
             used_by=request.user if request.user and request.user.is_authenticated else None,
             notes=data.get('notes'),
-            balance_after=item.total_stock,
+            balance_after=available - deducted,
         )
 
         _check_supply_alerts(item)
@@ -3240,6 +3555,10 @@ class ReturnToProviderView(APIView):
 
     @transaction.atomic
     def post(self, request, batch_id):
+        blocked = _legacy_stock_entry_blocked('Returning supply stock to a provider')
+        if blocked:
+            return blocked
+
         qs = scope_queryset_to_branch(
             SupplyBatch.objects.select_for_update(), request.user, branch_field='supply_item__branch'
         )
@@ -3660,6 +3979,10 @@ class GeneralItemBatchCreateView(APIView):
 
     @transaction.atomic
     def post(self, request):
+        blocked = _legacy_stock_entry_blocked('Adding general-item stock')
+        if blocked:
+            return blocked
+
         serializer = GeneralItemBatchWriteSerializer(data=request.data, context={'user': request.user})
         if not serializer.is_valid():
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -3729,6 +4052,15 @@ class GeneralItemBatchUpdateView(APIView):
 
         data = dict(serializer.validated_data)
         data.pop('general_item_id', None)
+        if data.get('quantity') is not None and data['quantity'] > old_qty:
+            from django.conf import settings as dj_settings
+            if getattr(dj_settings, 'PHARMACY_REQUIRE_STOCK_BILLS', True):
+                return Response(
+                    {'error': 'Stock cannot be increased by editing a batch. Enter the provider bill under '
+                              'Stock Bills so the manager can approve it. (You can still reduce a quantity to '
+                              'correct a count.)', 'code': 'USE_STOCK_BILLS'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
         for attr, value in data.items():
             setattr(batch, attr, value)
         batch.save()
@@ -3875,6 +4207,10 @@ class GeneralItemReturnToProviderView(APIView):
 
     @transaction.atomic
     def post(self, request, batch_id):
+        blocked = _legacy_stock_entry_blocked('Returning general-item stock to a provider')
+        if blocked:
+            return blocked
+
         qs = scope_queryset_to_branch(
             GeneralItemBatch.objects.select_for_update(), request.user, branch_field='general_item__branch'
         )
@@ -4018,6 +4354,14 @@ class RemoveGeneralItemView(APIView):
         if quantity <= 0:
             return Response({'error': 'quantity must be at least 1.'}, status=status.HTTP_400_BAD_REQUEST)
 
+        from pharmacist.expiry import expired_message, is_expired
+        if is_expired(gen_item.batch.expiry_date):
+            return Response(
+                {'error': expired_message(gen_item.batch.batch_number, gen_item.batch.general_item.name, gen_item.batch.expiry_date),
+                 'expiry_date': str(gen_item.batch.expiry_date)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         if gen_item.batch.quantity < quantity:
             return Response(
                 {
@@ -4075,3 +4419,175 @@ class RemoveGeneralItemView(APIView):
                 {'error': f"Failed to remove item: {_safe_detail(e)}"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Stage 3 — repricing of supply stock (D8, D22)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _price_scope(request):
+    return scope_queryset_to_branch(
+        SupplyBatch.objects.select_related('supply_item', 'supply_item__branch', 'dealer'),
+        request.user, branch_field='supply_item__branch', branch_id=request.query_params.get('branch'),
+    )
+
+
+class SupplyPricePendingListView(APIView):
+    """
+    GET /api/pharmacist/supplies/price-pending/
+    Batches still waiting for a price. Query: search, include_empty=1, include_non_billable=1.
+    Non-billable items are left out by default — they are usable without a price.
+    """
+    permission_classes = [IsAuthenticated, IsAdminOrPharmacist]
+
+    def get(self, request):
+        from .pricing import NEEDS_PRICE_Q
+        qs = _price_scope(request).filter(NEEDS_PRICE_Q).exclude(status='REJECTED')
+        if request.query_params.get('include_non_billable') != '1':
+            qs = qs.filter(supply_item__is_billable=True)
+        if request.query_params.get('include_empty') != '1':
+            qs = qs.filter(quantity__gt=0)
+        search = (request.query_params.get('search') or '').strip()
+        if search:
+            qs = qs.filter(Q(supply_item__name__icontains=search) | Q(batch_number__icontains=search))
+        no_cost_count = qs.filter(unit_cost=0).count()          # batches that cannot be priced until a cost is entered
+        if request.query_params.get('no_cost') == '1':
+            qs = qs.filter(unit_cost=0)
+        rows = list(qs.order_by('supply_item__name', 'expiry_date', 'batch_id')[:500])
+        data = SupplyBatchSerializer(rows, many=True).data
+        for row, b in zip(data, rows):
+            row['is_billable'] = b.supply_item.is_billable
+            row['cost_editable'] = (not b.unit_cost or b.unit_cost == 0) and not b.dealer_id
+            row['cost_locked_dealer'] = bool((not b.unit_cost or b.unit_cost == 0) and b.dealer_id)
+        return Response({'count': len(data), 'no_cost_count': no_cost_count, 'results': data})
+
+
+class SupplyBillableReviewView(APIView):
+    """
+    GET /api/pharmacist/supplies/billable-review/   (?all=1 lists every active billable item, not only those with unpriced stock)
+    The one-time "which items are billable?" list. Housekeeping and PPE items come back with suggest_non_billable=true;
+    nothing changes until the pharmacist confirms through bulk-billable.
+    """
+    permission_classes = [IsAuthenticated, IsAdminOrPharmacist]
+
+    def get(self, request):
+        from .pricing import NEEDS_PRICE_Q
+        from .models import SupplyCategoryChoices
+        items = scope_queryset_to_branch(SupplyItem.objects.filter(is_active=True, is_billable=True), request.user,
+                                         branch_field='branch', branch_id=request.query_params.get('branch'))
+        out = []
+        for it in items.order_by('category', 'name'):
+            pending = it.batches.filter(NEEDS_PRICE_Q, quantity__gt=0).exclude(status='REJECTED').count()
+            if pending == 0 and request.query_params.get('all') != '1':
+                continue
+            out.append({
+                'item_id': it.item_id, 'name': it.name, 'category': it.category, 'category_display': it.get_category_display(),
+                'unit_display': it.get_unit_display(), 'pending_batches': pending, 'total_stock': it.total_stock,
+                'suggest_non_billable': it.category in (SupplyCategoryChoices.HOUSEKEEPING, SupplyCategoryChoices.PPE),
+            })
+        return Response({'count': len(out), 'results': out})
+
+
+class SupplyBulkBillableView(APIView):
+    """POST /api/pharmacist/supplies/items/bulk-billable/  {item_ids: [...], is_billable: true|false}  — audited per item."""
+    permission_classes = [IsAuthenticated, IsAdminOrPharmacist]
+
+    @transaction.atomic
+    def post(self, request):
+        from administration.audit import log_audit
+        from .pricing import flag_unpriced_batches
+        ids, flag = request.data.get('item_ids'), request.data.get('is_billable')
+        if not isinstance(ids, list) or not ids or len(ids) > 500 or any(not isinstance(i, int) for i in ids):
+            return Response({'error': 'Give between 1 and 500 whole-number item ids.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not isinstance(flag, bool):
+            return Response({'error': 'is_billable must be true or false.'}, status=status.HTTP_400_BAD_REQUEST)
+        items = scope_queryset_to_branch(SupplyItem.objects.select_for_update().filter(pk__in=ids), request.user, branch_field='branch')
+        found = {i.pk: i for i in items}
+        missing = [i for i in ids if i not in found]
+        if missing:
+            return Response({'error': 'Some items were not found. Nothing was changed.', 'missing': missing}, status=status.HTTP_400_BAD_REQUEST)
+        changed = 0
+        for it in found.values():
+            if it.is_billable == flag:
+                continue
+            it.is_billable = flag
+            it.save(update_fields=['is_billable', 'updated_at'])
+            log_audit(request.user, 'Pharmacy', 'UPDATE', it, label=f"Supply item {it.name}: billable flag",
+                      extra=f"is_billable {not flag} -> {flag} (review screen)", branch=it.branch)
+            if flag:
+                flag_unpriced_batches(request.user, it)
+            changed += 1
+        return Response({'message': f'{changed} item(s) updated.', 'changed': changed, 'unchanged': len(found) - changed})
+
+
+class SupplyBatchPriceView(APIView):
+    """POST /api/pharmacist/supplies/batches/<id>/price/  {mrp, gst_percentage, unit_cost?}"""
+    permission_classes = [IsAuthenticated, IsAdminOrPharmacist]
+
+    @transaction.atomic
+    def post(self, request, batch_id):
+        from .pricing import PricingError, price_batch
+        qs = scope_queryset_to_branch(
+            SupplyBatch.objects.select_for_update().select_related('supply_item', 'supply_item__branch'),
+            request.user, branch_field='supply_item__branch',
+        )
+        batch = get_object_or_404(qs, pk=batch_id)
+        try:
+            price_batch(request.user, batch, request.data.get('mrp'), request.data.get('gst_percentage', batch.gst_percentage),
+                        request.data.get('unit_cost'))
+        except PricingError as exc:
+            return Response({exc.field or 'error': str(exc), 'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except (ValidationError, IntegrityError) as exc:
+            return Response({'error': exc.messages[0] if hasattr(exc, 'messages') and exc.messages else _safe_detail(exc)},
+                            status=status.HTTP_400_BAD_REQUEST)
+        return Response({'message': 'Batch priced.', 'batch': SupplyBatchSerializer(batch).data})
+
+
+class SupplyBulkPriceView(APIView):
+    """
+    POST /api/pharmacist/supplies/price-pending/bulk/
+    Either  {rows: [{batch_id, mrp, gst_percentage, unit_cost?}, ...]}
+    or      {batch_ids: [...], gst_percentage, markup_percent}   (MRP = cost x (1 + markup/100), rounded half-up)
+    All-or-nothing: if any row is invalid, nothing is saved and every problem is returned.
+    """
+    permission_classes = [IsAuthenticated, IsAdminOrPharmacist]
+
+    def post(self, request):
+        from decimal import Decimal, InvalidOperation
+        from .pricing import PricingError, bulk_price, money
+        rows = request.data.get('rows')
+        ids = request.data.get('batch_ids')
+        if rows is None and ids is None:
+            return Response({'error': "Send 'rows' or 'batch_ids'."}, status=status.HTTP_400_BAD_REQUEST)
+        if rows is not None and not isinstance(rows, list) or ids is not None and not isinstance(ids, list):
+            return Response({'error': 'rows / batch_ids must be lists.'}, status=status.HTTP_400_BAD_REQUEST)
+        wanted = [r.get('batch_id') for r in rows] if rows is not None else ids
+        if not wanted or len(wanted) > 500 or any(not isinstance(i, int) for i in wanted):
+            return Response({'error': 'Give between 1 and 500 whole-number batch ids.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            qs = scope_queryset_to_branch(
+                SupplyBatch.objects.select_for_update().select_related('supply_item', 'supply_item__branch'),
+                request.user, branch_field='supply_item__branch',
+            ).filter(pk__in=wanted)
+            by_id = {b.pk: b for b in qs}
+            if rows is None:
+                try:
+                    markup = Decimal(str(request.data.get('markup_percent')))
+                    if markup < 0:
+                        raise InvalidOperation
+                except (InvalidOperation, TypeError, ValueError):
+                    return Response({'error': 'markup_percent must be a number, 0 or more.'}, status=status.HTTP_400_BAD_REQUEST)
+                gst = request.data.get('gst_percentage', 0)
+                rows = []
+                for bid in wanted:
+                    b = by_id.get(bid)
+                    mrp = None
+                    if b is not None and b.unit_cost and b.unit_cost > 0:
+                        mrp = money(b.unit_cost * (Decimal('1') + markup / Decimal('100')), 'mrp')
+                    rows.append({'batch_id': bid, 'mrp': mrp, 'gst_percentage': gst})
+            done, errors = bulk_price(request.user, by_id, rows)
+        if errors:
+            return Response({'error': 'Nothing was saved. Fix the rows below and try again.', 'errors': errors},
+                            status=status.HTTP_400_BAD_REQUEST)
+        return Response({'message': f'{len(done)} batch(es) priced.', 'count': len(done),
+                         'batches': SupplyBatchSerializer(done, many=True).data})

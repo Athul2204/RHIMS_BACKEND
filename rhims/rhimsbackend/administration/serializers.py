@@ -15,6 +15,7 @@ ROLE_MIN_AGE = {
     "Doctor":       25,
     "Lab Technician": 21,
     "Manager":      24,
+    "Nurse":        21,
 }
 
 ROLE_QUALIFICATION_RULES = {
@@ -47,6 +48,23 @@ def calculate_age(dob):
         return 0
     today = timezone.localdate()
     return (today - dob).days // 365
+
+
+def validate_nurse_credentials(role, registration_number, council):
+    """
+    A Nurse must have both a nursing registration number and a council.
+    Raised here (as a 400) so the model-level check in StaffProfile.clean()
+    never surfaces as a 500 from StaffProfile.save()'s full_clean().
+    """
+    if role != "Nurse":
+        return
+    errors = {}
+    if not (registration_number or "").strip():
+        errors["nursing_registration_number"] = "Nursing registration number is required for a Nurse."
+    if not (council or "").strip():
+        errors["nursing_council"] = "Nursing council is required for a Nurse."
+    if errors:
+        raise serializers.ValidationError(errors)
 
 
 # ─── User Serializer ──────────────────────────────────────────────
@@ -159,6 +177,11 @@ class StaffProfileSerializer(serializers.ModelSerializer):
             })
 
         validate_qualification_for_role(role, validated_data.get("qualification", ""))
+        validate_nurse_credentials(
+            role,
+            validated_data.get("nursing_registration_number"),
+            validated_data.get("nursing_council"),
+        )
 
         return StaffProfile.objects.create(user=user, **validated_data)
 
@@ -184,6 +207,12 @@ class StaffProfileSerializer(serializers.ModelSerializer):
             validate_qualification_for_role(role, qual)
         elif not instance.qualification:
             validate_qualification_for_role(role, "")
+
+        validate_nurse_credentials(
+            role,
+            validated_data.get("nursing_registration_number", instance.nursing_registration_number),
+            validated_data.get("nursing_council", instance.nursing_council),
+        )
 
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
@@ -586,10 +615,25 @@ class DoctorProfileSerializer(serializers.ModelSerializer):
 
 # ─── Procedure Serializer ────────────────────────────────────────
 class ProcedureSerializer(serializers.ModelSerializer):
+    medicine_name = serializers.SerializerMethodField()
+
     class Meta:
         model = Procedure
         fields = "__all__"
         read_only_fields = ["procedure_id", "created_at", "updated_at", "created_by_pharmacist"]
+
+    def get_medicine_name(self, obj):
+        return obj.medicine.name if obj.medicine_id else None
+
+    def validate(self, attrs):
+        med = attrs.get("medicine", getattr(self.instance, "medicine", None))
+        branch = attrs.get("branch", getattr(self.instance, "branch", None))
+        if med is not None:
+            if not med.is_active:
+                raise serializers.ValidationError({"medicine": "That medicine is not active."})
+            if branch is not None and med.branch_id != getattr(branch, "pk", branch):
+                raise serializers.ValidationError({"medicine": "Choose a medicine of this branch."})
+        return attrs
 
 
 # ─── Billing Department Serializer ────────────────────────────────
@@ -601,6 +645,29 @@ class BillingDepartmentSerializer(serializers.ModelSerializer):
 
 
 # ─── Audit Log Serializer ────────────────────────────────────────
+# ── Stage 8 (D53): lab operator helpers shared by the Branch and Hospital Settings serializers ──
+def _lab_operator_of(branch):
+    from .models import HospitalSettings
+    return HospitalSettings.objects.filter(branch=branch).values_list("lab_operator", flat=True).first() or "HOSPITAL"
+
+
+def _set_lab_operator(branch, value):
+    from .models import HospitalSettings
+    hs = HospitalSettings.get(branch)
+    if hs.lab_operator != value:
+        hs.lab_operator = value
+        hs.save()
+
+
+def _guard_lab_operator_change(branch, value):
+    """A lab bill already billed to an open stay would be stranded by switching the lab operator, so refuse the switch."""
+    if branch is not None and value != _lab_operator_of(branch):
+        from pharmacist.stay_lab import open_stay_lab_links
+        if open_stay_lab_links(branch).exists():
+            raise serializers.ValidationError("Some lab bills are still billed to open stays at this branch. Settle or discharge those stays first.")
+    return value
+
+
 class BranchSerializer(serializers.ModelSerializer):
     """
     Branch itself is not covered by the usual scope_queryset_to_branch
@@ -610,10 +677,36 @@ class BranchSerializer(serializers.ModelSerializer):
     by Branch.clean(), same as the model.
     """
 
+        # Stage 8 (D53): who runs the lab at this branch. The single source of truth is HospitalSettings.lab_operator
+    # (one row per branch, also editable on the Hospital Settings page); the Branch form just reads / writes it.
+    lab_operator = serializers.ChoiceField(choices=[("HOSPITAL", "Hospital-run lab"), ("THIRD_PARTY", "Third-party lab")], required=False)
+
+    def validate_lab_operator(self, value):
+        return _guard_lab_operator_change(self.instance, value)
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["lab_operator"] = _lab_operator_of(instance)
+        return data
+
+    def create(self, validated_data):
+        lab = validated_data.pop("lab_operator", None)
+        branch = super().create(validated_data)
+        if lab:
+            _set_lab_operator(branch, lab)
+        return branch
+
+    def update(self, instance, validated_data):
+        lab = validated_data.pop("lab_operator", None)
+        branch = super().update(instance, validated_data)
+        if lab:
+            _set_lab_operator(branch, lab)
+        return branch
+
     class Meta:
         model = Branch
         fields = [
-            "branch_id", "name", "code", "address", "phone",
+            "branch_id", "name", "code", "address", "phone", "lab_operator",
             "is_active", "created_at", "updated_at",
         ]
         read_only_fields = ["branch_id", "created_at", "updated_at"]
@@ -742,9 +835,22 @@ class HospitalSettingsSerializer(serializers.ModelSerializer):
             'mrd_registration_fee',
             'default_home_visit_fee',
             'default_home_visit_travel_charge',
+            'lab_operator',
+            'vitals_alert_defaults',
             'updated_at',
         ]
         read_only_fields = ['updated_at']
+
+    def validate_lab_operator(self, value):                       # Stage 8: same guard as the Branch form
+        return _guard_lab_operator_change(getattr(self.instance, "branch", None), value)
+
+    def validate_vitals_alert_defaults(self, value):
+        """Stage 2 follow-up: branch default alert limits for vitals. Blank = use the built-in limits."""
+        from clinical.vitals import clean_thresholds
+        try:
+            return clean_thresholds(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc))
 
     def validate_mrd_registration_fee(self, value):
         if value < 0:

@@ -1,5 +1,5 @@
 from django.db import models, transaction
-from django.core.validators import RegexValidator, MinValueValidator
+from django.core.validators import RegexValidator, MinValueValidator, MaxValueValidator
 from django.utils import timezone
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError
@@ -80,6 +80,7 @@ class StaffProfile(models.Model):
         ("Doctor", "Doctor"),
         ("Lab Technician", "Lab Technician"),
         ("Manager", "Manager"),
+        ("Nurse", "Nurse"),
     ]
 
     STAFF_CODE_PREFIX = {
@@ -89,6 +90,7 @@ class StaffProfile(models.Model):
         "Doctor":       "DOC",
         "Lab Technician": "LAB",
         "Manager":      "MGR",
+        "Nurse":        "NUR",
     }
 
     id = models.AutoField(primary_key=True)
@@ -139,6 +141,12 @@ class StaffProfile(models.Model):
     address = models.TextField(blank=True, null=True)
 
     qualification = models.CharField(max_length=255, default="Not Specified")
+
+    # Nurse-only credentials (mandatory when role == "Nurse", enforced in
+    # clean() and in StaffProfileSerializer). Nullable so every other role
+    # is unaffected.
+    nursing_registration_number = models.CharField(max_length=50, null=True, blank=True)
+    nursing_council = models.CharField(max_length=150, null=True, blank=True)
 
     SALARY_TYPE_CHOICES = [
         ("Monthly", "Monthly"),
@@ -205,12 +213,22 @@ class StaffProfile(models.Model):
                 "Doctor": 25,
                 "Lab Technician": 21,
                 "Manager": 24,
+                "Nurse": 21,
             }.get(self.role, 21)
 
             if calculate_age(self.date_of_birth) < min_age:
                 raise ValidationError({
                     "date_of_birth": f"{self.role} must be at least {min_age} years old."
                 })
+
+        if self.role == "Nurse":
+            errors = {}
+            if not (self.nursing_registration_number or "").strip():
+                errors["nursing_registration_number"] = "Nursing registration number is required for a Nurse."
+            if not (self.nursing_council or "").strip():
+                errors["nursing_council"] = "Nursing council is required for a Nurse."
+            if errors:
+                raise ValidationError(errors)
 
         if self.salary and not (1 <= self.salary <= 1_000_000):
             raise ValidationError({"salary": "Salary must be between ₹1 and ₹10,00,000."})
@@ -452,6 +470,25 @@ class Procedure(models.Model):
     )
 
     is_active = models.BooleanField(default=True)
+
+    # Stage 3 (D46): optional GST on a procedure. Default 0 = no GST, so every existing bill is unchanged.
+    # A bill line will snapshot this percentage when it is created (later stage). Confirm the rate with the accountant.
+    gst_percentage = models.DecimalField(
+        max_digits=5, decimal_places=2, default=0,
+        validators=[MinValueValidator(0), MaxValueValidator(100)],
+        help_text="GST % added on top of the procedure charge (0 = none).",
+    )
+
+    # The drug this procedure gives (e.g. "Pantop injection" -> Pantop 40 mg vial). Optional. When set, the nurse
+    # completing the procedure picks the batch and the vial(s) come off pharmacy stock and are billed.
+    medicine = models.ForeignKey(
+        "pharmacist.Medicine", null=True, blank=True, on_delete=models.SET_NULL, related_name="procedures_using",
+        help_text="Medicine given by this procedure (an injection vial, say). Blank = the procedure uses no pharmacy medicine.",
+    )
+    medicine_quantity = models.PositiveIntegerField(
+        default=1, validators=[MinValueValidator(1), MaxValueValidator(100)],
+        help_text="Units of that medicine used each time the procedure is done (usually 1 vial).",
+    )
 
     created_by_pharmacist = models.BooleanField(
         default=False,
@@ -944,6 +981,30 @@ class HospitalSettings(models.Model):
         default=0,
         validators=[MinValueValidator(0)],
         help_text='Manager-set default Travel Charge, pre-filled on new Home Visit bills.',
+    )
+
+    LAB_OPERATOR_CHOICES = [
+        ("HOSPITAL", "Hospital-run lab"),
+        ("THIRD_PARTY", "Third-party lab"),
+    ]
+    lab_operator = models.CharField(
+        max_length=12,
+        choices=LAB_OPERATOR_CHOICES,
+        default="HOSPITAL",
+        help_text=(
+            "Who operates the lab at this branch. HOSPITAL: lab charges of a stay are "
+            "included on the discharge bill. THIRD_PARTY: they are excluded. "
+            "Changed by the admin only (audited)."
+        ),
+    )
+
+    vitals_alert_defaults = models.JSONField(
+        null=True, blank=True,
+        help_text=(
+            "Branch default alert thresholds for vitals, e.g. "
+            "{\"pulse\": {\"min\": 50, \"max\": 120}, \"spo2\": {\"min\": 92}}. "
+            "Overrides the built-in defaults; a doctor's vitals order can override per stay."
+        ),
     )
 
     updated_at = models.DateTimeField(auto_now=True)
