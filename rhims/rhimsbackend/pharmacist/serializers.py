@@ -1,3 +1,4 @@
+from administration.print_utils import BranchPrintHeaderMixin
 from rest_framework import serializers
 from django.utils import timezone
 from decimal import Decimal
@@ -539,7 +540,7 @@ class PharmacyBillProcedureItemSerializer(serializers.ModelSerializer):
 # PHARMACY BILL SERIALIZERS
 # ============================================================
 
-class PharmacyBillSerializer(serializers.ModelSerializer):
+class PharmacyBillSerializer(BranchPrintHeaderMixin, serializers.ModelSerializer):
     medicine_items = PharmacyBillMedicineItemSerializer(many=True, read_only=True)
     procedure_items = serializers.SerializerMethodField()
     administered_items = serializers.SerializerMethodField()
@@ -731,6 +732,7 @@ class PharmacyBillSerializer(serializers.ModelSerializer):
     class Meta:
         model = PharmacyBill
         fields = [
+            'branch_name', 'branch_address', 'branch_phone',
             'bill_id',
             'bill_number',
             'bill_kind',

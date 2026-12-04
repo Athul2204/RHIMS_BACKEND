@@ -36,7 +36,9 @@ from rest_framework import serializers
 from django.utils import timezone
 from decimal import Decimal
 
-from .models import Patient, ConsultationBill, patient_is_revisit_eligible
+from .models import (
+    Patient, ConsultationBill, patient_is_revisit_eligible, resolve_home_billing_department,
+)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -820,24 +822,30 @@ class ConsultationBillSerializer(serializers.ModelSerializer):
                 self.instance.patient if self.instance else None
             )
             if patient:
-                today = timezone.localdate()
-                # Check for active revisit window. Cancelled appointments
-                # are excluded — a cancelled visit never actually happened,
-                # so it can't grant a free revisit for the next real visit
-                # (kept in sync with patient_is_revisit_eligible()).
-                eligible = ConsultationBill.objects.filter(
-                    patient=patient,
-                    consultation_type="NEW",
-                    revisit_valid_until__gte=today,
-                ).exclude(consultation__status='CANCELLED').exists()
-                
-                if not eligible:
-                    raise serializers.ValidationError({
-                        "consultation_type": (
-                            "No active revisit window found for this patient. "
-                            "Create a NEW consultation and charge accordingly."
+                # A free revisit is DEPARTMENT based: valid only in the same
+                # department as the patient's earlier paid NEW consultation
+                # (any doctor of that department). Same doctor, different
+                # department => bill as a fresh NEW consultation. Cancelled
+                # appointments never seed a window (handled inside
+                # patient_is_revisit_eligible()).
+                department = data.get("billed_department") or (
+                    getattr(self.instance, "billed_department", None) if self.instance else None
+                )
+                if not patient_is_revisit_eligible(patient, department):
+                    if department is None:
+                        msg = (
+                            "Select the billing department first - a free revisit "
+                            "is only valid in the same department as the earlier "
+                            "New consultation."
                         )
-                    })
+                    else:
+                        msg = (
+                            "No active revisit window for this patient in the "
+                            f"{department.name} department. A free revisit applies "
+                            "only within the same department - create a NEW "
+                            "consultation and charge accordingly."
+                        )
+                    raise serializers.ValidationError({"consultation_type": msg})
 
         # ────────────────────────────────────────────────────────────────
         # PAYMENT VALIDATIONS
@@ -1100,12 +1108,16 @@ class ConsultationPreBookingWriteSerializer(serializers.ModelSerializer):
                         'Select "New patient" as NEW, or pick the patient from the search.'
                     )
                 })
-            if not patient_is_revisit_eligible(patient):
+            # Free revisit is DEPARTMENT based: same department as the
+            # earlier paid NEW consultation (any doctor), within 3 days.
+            department = resolve_home_billing_department(doctor=doctor, guest_doctor=guest_doctor)
+            if not patient_is_revisit_eligible(patient, department):
                 raise serializers.ValidationError({
                     'consultation_type': (
-                        'No active revisit window found for this patient. '
-                        'Revisits are only free within 3 days (today, tomorrow, or the '
-                        'day after) of their last NEW consultation — book this as NEW instead.'
+                        'No active revisit window found for this patient in this '
+                        'doctor\'s department. Revisits are only free within 3 days '
+                        '(today, tomorrow, or the day after) of their last NEW '
+                        'consultation in the SAME department — book this as NEW instead.'
                     )
                 })
             # Revisit consultations are always ₹0, regardless of what was

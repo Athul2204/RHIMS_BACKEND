@@ -684,36 +684,83 @@ class ConsultationBill(models.Model):
             ("branch", "bill_number"),
         ]
 
-def patient_is_revisit_eligible(patient):
+def resolve_home_billing_department(doctor=None, guest_doctor=None):
     """
-    Shared eligibility check used by RevisitCheckView, the prebooking
-    write serializer, and the prebooking convert flow, so the three stay
-    in sync instead of re-implementing this logic separately.
+    The BillingDepartment a consultation with this doctor/guest doctor is
+    billed against by default: the doctor's own free-text `department`
+    matched (case-insensitively) against the manager-curated, active
+    BillingDepartment list. Same matching ConsultationBillSerializer uses
+    when reception doesn't pick a department explicitly.
 
-    True while `today` is within the patient's free-revisit window: the
-    day of their last NEW consultation plus the following 2 days —
-    i.e. today, tomorrow, and the day after tomorrow relative to that
-    visit. False (and the caller should default back to NEW) once that
-    3-day window has passed.
+    Returns None when there is no doctor, no department on the profile,
+    or no matching active BillingDepartment.
+    """
+    from administration.models import BillingDepartment
+
+    name = None
+    if doctor is not None:
+        name = getattr(doctor, 'department', None)
+    elif guest_doctor is not None:
+        name = getattr(guest_doctor, 'department', None)
+    if not name or not str(name).strip():
+        return None
+    return BillingDepartment.objects.filter(
+        name__iexact=str(name).strip(), is_active=True
+    ).first()
+
+
+def revisit_department_ids(patient):
+    """
+    IDs of the BillingDepartments in which `patient` currently has an
+    active free-revisit window (a paid, non-cancelled NEW bill whose
+    revisit_valid_until has not passed).
+    """
+    today = timezone.localdate()
+    return set(
+        ConsultationBill.objects
+        .filter(
+            patient=patient,
+            consultation_type='NEW',
+            revisit_valid_until__gte=today,
+            billed_department__isnull=False,
+        )
+        .exclude(consultation__status='CANCELLED')
+        .values_list('billed_department_id', flat=True)
+    )
+
+
+def patient_is_revisit_eligible(patient, department=None):
+    """
+    Shared eligibility check used by RevisitCheckView, the bill and
+    prebooking serializers, the prebooking convert flow and the public
+    website booking flow, so they all stay in sync.
+
+    RULE (department based, NOT doctor based):
+      * A free revisit is only valid in the SAME DEPARTMENT as the
+        earlier paid NEW consultation. A different doctor in the same
+        department is still a free revisit; the same doctor billed under
+        a different department is a fresh, paid NEW consultation.
+      * The window is the day of that NEW consultation plus the
+        following 2 days (today, tomorrow, day after tomorrow).
+      * A patient may hold several windows at once (one per department);
+        any non-cancelled NEW bill in the requested department that is
+        still inside its window qualifies, not only the most recent one.
+
+    `department` is a BillingDepartment instance or pk. If the department
+    is unknown (None) eligibility cannot be established, so this returns
+    False and the caller should bill as NEW.
 
     A cancelled appointment never actually happened clinically, so it
-    must not be able to seed a free-revisit window for the patient's
-    next real visit. Bills whose linked Consultation was cancelled are
-    excluded from the lookup entirely (in addition to CancelBillView
-    clearing revisit_valid_until on the cancelled bill itself — this
-    filter is the belt to that braces, e.g. for older cancelled bills
-    from before that field was cleared).
+    must not seed a free-revisit window: bills whose linked Consultation
+    was cancelled are excluded (in addition to CancelBillView clearing
+    revisit_valid_until on the cancelled bill itself).
     """
-    latest_new_bill = (
-        ConsultationBill.objects
-        .filter(patient=patient, consultation_type='NEW')
-        .exclude(consultation__status='CANCELLED')
-        .order_by('-consultation_date')
-        .first()
-    )
-    if not latest_new_bill or latest_new_bill.revisit_valid_until is None:
+    if department is None:
         return False
-    return timezone.localdate() <= latest_new_bill.revisit_valid_until
+    department_id = getattr(department, 'pk', department)
+    if department_id is None:
+        return False
+    return department_id in revisit_department_ids(patient)
 
 
 # ─────────────────────────────────────────────────────────

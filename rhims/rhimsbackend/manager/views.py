@@ -5365,7 +5365,10 @@ class PublicPreBookingCreateView(APIView):
 
     def post(self, request):
         from doctor.models import DoctorProfile
-        from reception.models import ConsultationPreBooking, Patient, patient_is_revisit_eligible
+        from reception.models import (
+            ConsultationPreBooking, Patient, patient_is_revisit_eligible,
+            resolve_home_billing_department,
+        )
 
         ser = PublicPreBookingSerializer(data=request.data)
         if not ser.is_valid():
@@ -5422,7 +5425,11 @@ class PublicPreBookingCreateView(APIView):
                 # the window closed between the frontend's live check and
                 # this submit), we silently fall back to a normal paid
                 # NEW booking rather than erroring.
-                book_as_revisit = bool(data.get("is_revisit")) and patient_is_revisit_eligible(patient)
+                # Department based: only free in the same department as the
+                # patient's earlier paid NEW consultation (any doctor in it).
+                book_as_revisit = bool(data.get("is_revisit")) and patient_is_revisit_eligible(
+                    patient, resolve_home_billing_department(doctor=doctor)
+                )
                 consultation_type = "REVISIT" if book_as_revisit else "NEW"
                 consultation_fee = Decimal("0") if book_as_revisit else doctor.consultation_fee
 
@@ -5471,14 +5478,34 @@ class PublicMrdCheckView(APIView):
     throttle_scope = "public_write"
 
     def post(self, request):
-        from reception.models import patient_is_revisit_eligible
+        from reception.models import (
+            patient_is_revisit_eligible, resolve_home_billing_department, revisit_department_ids,
+        )
+        from doctor.models import DoctorProfile
 
         ser = PublicMrdCheckSerializer(data=request.data)
         if not ser.is_valid():
             return Response(ser.errors, status=400)
 
         patient = ser._existing_patient
-        is_eligible = patient_is_revisit_eligible(patient)
+
+        # Free revisit is DEPARTMENT based. If the form already knows the
+        # doctor (optional `doctor_id`), check that doctor's department;
+        # otherwise we can only say whether the patient has an open window.
+        doctor = None
+        raw_doctor_id = request.data.get("doctor_id")
+        if raw_doctor_id not in (None, ""):
+            try:
+                doctor = DoctorProfile.objects.filter(pk=int(raw_doctor_id)).first()
+            except (TypeError, ValueError):
+                doctor = None
+        has_open_window = bool(revisit_department_ids(patient))
+        if doctor is not None:
+            is_eligible = patient_is_revisit_eligible(
+                patient, resolve_home_billing_department(doctor=doctor)
+            )
+        else:
+            is_eligible = has_open_window
 
         return Response({
             "valid": True,
@@ -5487,7 +5514,15 @@ class PublicMrdCheckView(APIView):
             "is_revisit_eligible": is_eligible,
             "message": (
                 "You're eligible for a free revisit consultation with this doctor."
-                if is_eligible else None
+                if (is_eligible and doctor is not None)
+                else "You may be eligible for a free revisit if you book a doctor in the same "
+                     "department as your earlier consultation."
+                if is_eligible
+                else (
+                    "A free revisit is only valid in the same department as your earlier "
+                    "consultation - this doctor is in a different department."
+                    if (has_open_window and doctor is not None) else None
+                )
             ),
         })
 

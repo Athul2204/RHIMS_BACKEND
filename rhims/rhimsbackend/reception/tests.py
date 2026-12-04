@@ -5,7 +5,7 @@ from datetime import date, timedelta
 
 from reception.models import Patient, ConsultationBill
 from reception.serializers import ConsultationBillSerializer
-from administration.models import Branch, StaffProfile
+from administration.models import Branch, StaffProfile, BillingDepartment
 from doctor.models import DoctorProfile
 
 
@@ -83,37 +83,110 @@ class ConsultationBillSerializerTestCase(TestCase):
         serializer = ConsultationBillSerializer(data=data)
         self.assertTrue(serializer.is_valid(), serializer.errors)
 
+    # ── Revisit rule: DEPARTMENT based (not doctor based) ───────────────
+    _doctor_seq = 0
+
+    def _make_doctor(self, username, department):
+        type(self)._doctor_seq += 1
+        phone = f"+9198765{10000 + type(self)._doctor_seq:05d}"
+        user = User.objects.create_user(username=username, first_name=username, last_name="Doc", password="pw")
+        staff = StaffProfile.objects.create(
+            user=user, branch=self.branch, role="Doctor",
+            date_of_birth=date(1990, 1, 1), phone=phone,
+        )
+        doc, _ = DoctorProfile.objects.get_or_create(staff=staff)
+        doc.department = department
+        doc.consultation_fee = 500.00
+        doc.is_available = True
+        doc.save()
+        return doc
+
+    def _paid_new_bill(self, doctor, department):
+        bill = ConsultationBill.objects.create(
+            patient=self.patient, doctor=doctor, doctor_name="Dr. X",
+            consultation_fee=500.00, consultation_type="NEW",
+            payment_method="CASH", payment_status="PAID",
+            billed_department=department,
+        )
+        bill.revisit_valid_until = date.today() + timedelta(days=2)
+        bill.save()
+        return bill
+
+    def _revisit_data(self, doctor, department=None):
+        data = {
+            "patient": self.patient.patient_id,
+            "doctor": doctor.profile_id,
+            "consultation_fee": 0.00,
+            "payment_method": "CASH",
+            "consultation_type": "REVISIT",
+        }
+        if department is not None:
+            data["billed_department"] = department.pk
+        return data
+
     def test_revisit_bill_requires_valid_window(self):
         """
         A REVISIT consultation requires an active revisit window (within 2 days
-        of a previous NEW consultation).
+        of a previous NEW consultation) IN THE SAME DEPARTMENT.
         """
+        cardio = BillingDepartment.objects.create(name="Cardiology")
+        self.doctor.department = "Cardiology"
+        self.doctor.save()
+
         # 1. No previous bill - should fail
-        data = {
-            "patient": self.patient.patient_id,
-            "doctor": self.doctor.profile_id,
-            "consultation_fee": 0.00,
-            "payment_method": "CASH",
-            "consultation_type": "REVISIT"
-        }
+        data = self._revisit_data(self.doctor)
         serializer = ConsultationBillSerializer(data=data)
         self.assertFalse(serializer.is_valid())
         self.assertIn("consultation_type", serializer.errors)
 
-        # 2. Add a NEW bill
-        new_bill = ConsultationBill.objects.create(
-            patient=self.patient,
-            doctor=self.doctor,
-            doctor_name="Dr. Test Doctor",
-            consultation_fee=500.00,
-            consultation_type="NEW",
-            payment_method="CASH",
-            payment_status="PAID"
-        )
-        new_bill.revisit_valid_until = date.today() + timedelta(days=2)
-        new_bill.save()
+        # 2. Add a paid NEW bill in Cardiology
+        self._paid_new_bill(self.doctor, cardio)
 
-        # 3. Try creating revisit bill now - should succeed
+        # 3. Revisit now succeeds (department defaults from the doctor)
         serializer = ConsultationBillSerializer(data=data)
         self.assertTrue(serializer.is_valid(), serializer.errors)
 
+    def test_revisit_same_department_different_doctor_is_free(self):
+        cardio = BillingDepartment.objects.create(name="Cardiology")
+        self.doctor.department = "Cardiology"
+        self.doctor.save()
+        other_cardiologist = self._make_doctor("othercardio", "Cardiology")
+        self._paid_new_bill(self.doctor, cardio)
+
+        serializer = ConsultationBillSerializer(data=self._revisit_data(other_cardiologist))
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+    def test_revisit_same_doctor_different_department_is_not_free(self):
+        cardio = BillingDepartment.objects.create(name="Cardiology")
+        gen_med = BillingDepartment.objects.create(name="General Medicine")
+        self.doctor.department = "Cardiology"
+        self.doctor.save()
+        self._paid_new_bill(self.doctor, cardio)
+
+        # Same doctor, but billed under a different department -> must pay as NEW
+        serializer = ConsultationBillSerializer(data=self._revisit_data(self.doctor, gen_med))
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("consultation_type", serializer.errors)
+
+    def test_revisit_different_doctor_different_department_is_not_free(self):
+        cardio = BillingDepartment.objects.create(name="Cardiology")
+        BillingDepartment.objects.create(name="Orthopaedics")
+        self.doctor.department = "Cardiology"
+        self.doctor.save()
+        orthopod = self._make_doctor("orthodoc", "Orthopaedics")
+        self._paid_new_bill(self.doctor, cardio)
+
+        serializer = ConsultationBillSerializer(data=self._revisit_data(orthopod))
+        self.assertFalse(serializer.is_valid())
+        self.assertIn("consultation_type", serializer.errors)
+
+    def test_patient_is_revisit_eligible_per_department(self):
+        from reception.models import patient_is_revisit_eligible
+        cardio = BillingDepartment.objects.create(name="Cardiology")
+        ortho = BillingDepartment.objects.create(name="Orthopaedics")
+        self._paid_new_bill(self.doctor, cardio)
+
+        self.assertTrue(patient_is_revisit_eligible(self.patient, cardio))
+        self.assertFalse(patient_is_revisit_eligible(self.patient, ortho))
+        # Unknown department can never be verified -> bill as NEW
+        self.assertFalse(patient_is_revisit_eligible(self.patient, None))

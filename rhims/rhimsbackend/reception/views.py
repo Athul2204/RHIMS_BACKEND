@@ -25,7 +25,10 @@ from datetime import timedelta
 from decimal import Decimal
 import logging
 
-from .models import Patient, ConsultationBill, ConsultationPreBooking, patient_is_revisit_eligible
+from .models import (
+    Patient, ConsultationBill, ConsultationPreBooking,
+    patient_is_revisit_eligible, resolve_home_billing_department, revisit_department_ids,
+)
 from .serializers import (
     PatientSerializer,
     ConsultationBillSerializer,
@@ -185,14 +188,28 @@ class PatientDetailView(RetrieveUpdateAPIView):
 class RevisitCheckView(APIView):
     """
     GET /reception/revisit-check/?patient_id=<id>
+            [&department_id=<id> | &doctor_id=<id> | &guest_doctor_id=<id>]
+
     Check whether a patient is eligible for a free revisit.
 
-    Returns the latest NEW consultation bill and a flag indicating
-    whether the revisit window is still active.
+    RULE: a free revisit is DEPARTMENT based, not doctor based. It is valid
+    only in the same department as the patient's earlier paid NEW
+    consultation (any doctor of that department). Same doctor but a
+    different department is a new, paid consultation.
 
-    ✅ FIX (Bug 3): Response now uses keys that match the frontend:
-        - "is_revisit_eligible"  (was "eligible")
-        - "message"              (was "reason")
+    The department to check is, in order of precedence: `department_id`
+    (what reception picked on the bill), else the home department of
+    `doctor_id` / `guest_doctor_id`. If none is supplied the department is
+    unknown, so is_revisit_eligible is False, but `eligible_department_ids`
+    / `eligible_departments` still tell the UI which departments the
+    patient has an open window in.
+
+    Response keys (unchanged for existing callers):
+        - "is_revisit_eligible"
+        - "message"
+        - "latest_bill"
+    New keys: "department_id", "department_name",
+              "eligible_department_ids", "eligible_departments".
     """
     permission_classes = [IsAuthenticated, IsAdminOrReceptionist]
 
@@ -205,6 +222,8 @@ class RevisitCheckView(APIView):
             )
 
         from authentication.utils import scope_queryset_to_branch
+        from administration.models import BillingDepartment, GuestDoctorProfile
+        from doctor.models import DoctorProfile
 
         try:
             patient = scope_queryset_to_branch(Patient.objects.all(), request.user).get(pk=patient_id)
@@ -214,29 +233,44 @@ class RevisitCheckView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        today = timezone.localdate()
+        # ── Resolve the department being booked ─────────────────────────
+        department = None
+        qp = request.query_params
+        try:
+            if qp.get('department_id'):
+                department = BillingDepartment.objects.filter(pk=qp['department_id']).first()
+            elif qp.get('doctor_id'):
+                doc = DoctorProfile.objects.filter(pk=qp['doctor_id']).first()
+                department = resolve_home_billing_department(doctor=doc) if doc else None
+            elif qp.get('guest_doctor_id'):
+                gdoc = GuestDoctorProfile.objects.filter(pk=qp['guest_doctor_id']).first()
+                department = resolve_home_billing_department(guest_doctor=gdoc) if gdoc else None
+        except (ValueError, TypeError):
+            department = None
 
-        # Find latest NEW bill with an active revisit window.
-        # Cancelled appointments are excluded — a cancelled visit never
-        # actually happened, so it can't seed a free-revisit window for
-        # the patient's next real visit (see patient_is_revisit_eligible
-        # docstring for the same rule, kept in sync here).
-        latest_new_bill = (
-            ConsultationBill.objects
-            .filter(
-                patient=patient,
-                consultation_type='NEW',
-            )
-            .exclude(consultation__status='CANCELLED')
-            .order_by('-consultation_date')
-            .first()
+        eligible_ids = revisit_department_ids(patient)
+        eligible_departments = list(
+            BillingDepartment.objects.filter(pk__in=eligible_ids).order_by('name')
+            .values_list('pk', 'name')
         )
+        eligible_names = ", ".join(n for _, n in eligible_departments)
+
+        # Cancelled appointments are excluded — a cancelled visit never
+        # actually happened, so it can't seed a free-revisit window.
+        new_bills = (
+            ConsultationBill.objects
+            .filter(patient=patient, consultation_type='NEW')
+            .exclude(consultation__status='CANCELLED')
+        )
+        latest_new_bill = new_bills.order_by('-consultation_date').first()
+        if department is not None:
+            latest_new_bill = (
+                new_bills.filter(billed_department=department).order_by('-consultation_date').first()
+            )
 
         # Separately check whether the patient's actual most recent NEW
         # bill (cancelled or not) was cancelled, purely so the message
-        # explains *why* there's no window instead of leaving reception
-        # guessing — e.g. after cancel+refund, the next visit correctly
-        # shows not-eligible, and now says why.
+        # explains *why* there's no window.
         most_recent_new_bill = (
             ConsultationBill.objects
             .filter(patient=patient, consultation_type='NEW')
@@ -245,42 +279,42 @@ class RevisitCheckView(APIView):
         )
         most_recent_was_cancelled = bool(
             most_recent_new_bill
-            and (latest_new_bill is None or most_recent_new_bill.bill_id != latest_new_bill.bill_id)
             and getattr(getattr(most_recent_new_bill, 'consultation', None), 'status', None) == 'CANCELLED'
         )
 
-        if not latest_new_bill:
-            # ✅ FIX: keys renamed to match frontend (is_revisit_eligible, message)
-            return Response({
-                "is_revisit_eligible": False,
-                "message": (
-                    "Patient's last New consultation was cancelled — this visit "
-                    "will be billed as a fresh New Consultation."
-                    if most_recent_was_cancelled else
-                    "No previous NEW consultation found for this patient."
-                ),
-                "latest_bill": None,
-            })
+        eligible = department is not None and department.pk in eligible_ids
 
-        eligible = (
-            latest_new_bill.revisit_valid_until is not None
-            and today <= latest_new_bill.revisit_valid_until
-        )
+        if eligible:
+            message = f"Patient is within the revisit window for {department.name}."
+        elif eligible_ids:
+            if department is None:
+                message = (
+                    "Free revisit applies only in the same department as the earlier "
+                    f"New consultation ({eligible_names}). Select the doctor/department to confirm."
+                )
+            else:
+                message = (
+                    f"Free revisit is only valid in the same department ({eligible_names}). "
+                    f"{department.name} is a different department — bill as a New Consultation."
+                )
+        elif most_recent_was_cancelled:
+            message = (
+                "Patient's last New consultation was cancelled — this visit "
+                "will be billed as a fresh New Consultation."
+            )
+        elif most_recent_new_bill is None:
+            message = "No previous NEW consultation found for this patient."
+        else:
+            message = "Revisit window has expired or has not been activated."
 
-        # ✅ FIX: keys renamed to match frontend (is_revisit_eligible, message)
         return Response({
             "is_revisit_eligible": eligible,
-            "message": (
-                "Patient is within the revisit window."
-                if eligible
-                else (
-                    "Patient's last New consultation was cancelled — this visit "
-                    "will be billed as a fresh New Consultation."
-                    if most_recent_was_cancelled else
-                    "Revisit window has expired or has not been activated."
-                )
-            ),
-            "latest_bill": RevisitCheckSerializer(latest_new_bill).data,
+            "message": message,
+            "latest_bill": RevisitCheckSerializer(latest_new_bill).data if latest_new_bill else None,
+            "department_id": department.pk if department else None,
+            "department_name": department.name if department else None,
+            "eligible_department_ids": [pk for pk, _ in eligible_departments],
+            "eligible_departments": [{"id": pk, "name": n} for pk, n in eligible_departments],
         })
 
 
@@ -1243,9 +1277,26 @@ class ConsultationPreBookingConvertView(APIView):
         if not consultation_type:
             consultation_type = booking.consultation_type
 
+        # Department this visit is billed against: an explicit
+        # billed_department from the caller, else the doctor's home
+        # department. A free revisit is only valid in the SAME department
+        # as the earlier paid NEW consultation (any doctor in it).
+        from administration.models import BillingDepartment
+        billed_department = None
+        req_dept = request.data.get('billed_department')
+        if req_dept not in (None, ''):
+            billed_department = BillingDepartment.objects.filter(pk=req_dept, is_active=True).first()
+        if billed_department is None:
+            billed_department = resolve_home_billing_department(
+                doctor=booking.doctor, guest_doctor=booking.guest_doctor
+            )
+
         # Double check/enforce revisit eligibility if REVISIT is requested
         if consultation_type == 'REVISIT':
-            is_eligible = patient.patient_id is not None and patient_is_revisit_eligible(patient)
+            is_eligible = (
+                patient.patient_id is not None
+                and patient_is_revisit_eligible(patient, billed_department)
+            )
             if not is_eligible:
                 consultation_type = 'NEW'
 
@@ -1289,6 +1340,8 @@ class ConsultationPreBookingConvertView(APIView):
             bill_payload['doctor'] = booking.doctor_id
         if booking.guest_doctor_id:
             bill_payload['guest_doctor'] = booking.guest_doctor_id
+        if billed_department is not None:
+            bill_payload['billed_department'] = billed_department.pk
         if payment_method == 'UPI' and collect_payment:
             bill_payload['upi_reference'] = request.data.get('upi_reference', '') or 'PREBOOKING'
 

@@ -1,4 +1,5 @@
 # pyrefly: ignore [missing-import]
+from administration.print_utils import BranchPrintHeaderMixin
 from rest_framework import serializers
 # pyrefly: ignore [missing-import]
 from django.db import IntegrityError, transaction
@@ -662,7 +663,7 @@ class LabRequestStatusSerializer(serializers.Serializer):
 # ─────────────────────────────────────────────────────────
 # Lab Bill
 # ─────────────────────────────────────────────────────────
-class LabBillSerializer(serializers.ModelSerializer):
+class LabBillSerializer(BranchPrintHeaderMixin, serializers.ModelSerializer):
 
     billed_by_username = serializers.SerializerMethodField()
 

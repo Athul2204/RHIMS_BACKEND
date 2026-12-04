@@ -18,6 +18,7 @@ THE CALCULATION RULES (R5)
     only charges that were not on an issued day bill (held doctor visits / nursing / lab); its printed statement shows
     the WHOLE stay and then subtracts what was billed earlier and what was paid (D13).
 """
+from administration.print_utils import branch_print_header
 import logging
 from datetime import timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
@@ -659,6 +660,7 @@ def build_document(bill, fmt='summary', include_voided=False):
     stay = bill.stay or (Stay.objects.filter(consultation_id=bill.consultation_id).order_by('-stay_id').first() if bill.consultation_id else None)
     doc = {
         'format': fmt,
+        'branch': branch_print_header(getattr(bill, 'branch', None)),   # masthead: name / address / phone
         'bill': {'bill_id': bill.bill_id, 'bill_number': bill.bill_number, 'kind': bill.bill_kind,
                  'title': KIND_LABEL.get(bill.bill_kind, 'Bill'), 'status': bill.bill_status,
                  'draft': bill.bill_status in EDITABLE, 'cancelled': bill.bill_status == 'CANCELLED',

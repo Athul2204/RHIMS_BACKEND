@@ -13,6 +13,7 @@ Reception: POST deposits/  GET deposits/<consultation_id>/  GET deposits/receipt
 """
 import logging
 
+from administration.print_utils import branch_print_header
 from rest_framework import status as http
 from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.response import Response
@@ -206,7 +207,7 @@ def _receipt(p):
         title, bill = ('Deposit Refund Note' if p.kind == 'REFUND' else 'Advance Deposit Receipt'), None
     return {'title': title, 'receipt_number': p.receipt_number, 'kind': p.kind, 'amount': str(p.amount), 'method': 'ADJUSTMENT' if p.source else p.method,
             'upi_reference': p.upi_reference or None, 'date': p.collected_at.isoformat(), 'collected_by': sb._name(p.collected_by),
-            'branch': {'name': p.branch.name, 'code': p.branch.code}, 'patient': patient, 'bill': bill,
+            'branch': branch_print_header(p.branch), 'patient': patient, 'bill': bill,
             'reason': p.notes.replace('Deposit refund: ', '').replace('Refund: ', '') if p.kind == 'REFUND' else None}
 
 
